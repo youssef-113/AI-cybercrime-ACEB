@@ -1,19 +1,0 @@
-INFO:     Started server process [45122]
-INFO:     Waiting for application startup.
-INFO:     Application startup complete.
-INFO:     Uvicorn running on http://0.0.0.0:8001 (Press CTRL+C to quit)
-ChromaDB HTTP failed (Could not connect to a Chroma server. Are you sure it is running?) — trying in-memory
-Failed to send telemetry event ClientStartEvent: capture() takes 1 positional argument but 3 were given
-Failed to send telemetry event ClientCreateCollectionEvent: capture() takes 1 positional argument but 3 were given
-Loaded detection model vikp/surya_det3 on device cpu with dtype torch.float32
-Loaded recognition model vikp/surya_rec2 on device cpu with dtype torch.float32
-INFO:     127.0.0.1:34278 - "GET /ocr/health HTTP/1.1" 200 OK
-INFO:     127.0.0.1:44884 - "GET /ocr/health HTTP/1.1" 200 OK
-INFO:     127.0.0.1:58396 - "GET /ocr/health HTTP/1.1" 200 OK
-Detecting bboxes:   0%|          | 0/1 [00:00<?, ?it/s]Detecting bboxes: 100%|██████████| 1/1 [00:22<00:00, 22.67s/it]Detecting bboxes: 100%|██████████| 1/1 [00:22<00:00, 22.67s/it]
-Recognizing Text:   0%|          | 0/1 [00:00<?, ?it/s]OCR timed out after 120s for image.png
-INFO:     127.0.0.1:56252 - "POST /ocr/extract HTTP/1.1" 200 OK
-Recognizing Text: 100%|██████████| 1/1 [05:06<00:00, 306.78s/it]Recognizing Text: 100%|██████████| 1/1 [05:06<00:00, 306.80s/it]
-INFO:     127.0.0.1:43390 - "GET /health HTTP/1.1" 404 Not Found
-INFO:     127.0.0.1:54624 - "GET / HTTP/1.1" 200 OK
-INFO:     127.0.0.1:36564 - "GET /ocr/health HTTP/1.1" 200 OK

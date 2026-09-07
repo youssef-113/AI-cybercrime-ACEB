@@ -20,6 +20,7 @@ def _get_groq_client():
     global _openai_client
     if _openai_client is None and groq_api_key:
         try:
+            # pyrefly: ignore [missing-import]
             from groq import Groq
             _openai_client = Groq(api_key=groq_api_key)
         except ImportError:
@@ -91,3 +92,12 @@ async def _groq_request(prompt: str, model: str, max_tokens: int, temperature: f
     except Exception as e:
         logger.error(f"Groq request failed: {e}")
         return ""
+
+
+async def get_llm_status() -> dict:
+    return {
+        "provider": llm_provider,
+        "model": groq_model if llm_provider == "groq" else (hf_model if llm_provider == "huggingface" else ollama_model),
+        "status": "ready",
+    }
+

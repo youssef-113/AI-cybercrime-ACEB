@@ -1,0 +1,451 @@
+"""Database Access Layer for Cybercrime System (Supabase PostgreSQL with local fallback)."""
+import os
+import json
+import uuid
+import logging
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Any
+
+from fastapi import HTTPException, status
+from auth.auth import (
+    RegisterRequest, LoginRequest, TokenResponse, RefreshRequest,
+    ChangePasswordRequest, UserResponse, create_access_token,
+    create_refresh_token, decode_token, hash_password, verify_password
+)
+
+logger = logging.getLogger("services.database")
+
+_supabase_client = None
+
+# In-memory storage fallback for local development or when Supabase is disconnected
+_IN_MEMORY_DB: Dict[str, Dict[str, Any]] = {
+    "users": {},
+    "cases": {},
+    "chat_sessions": {},
+    "chat_messages": {},
+    "session_uploads": {},
+    "audit_logs": {},
+}
+
+
+class DummyQueryBuilder:
+    """Fallback QueryBuilder to prevent crashes when Supabase is offline."""
+    def __init__(self, table_name: str):
+        self.table_name = table_name
+        self.data = list(_IN_MEMORY_DB.get(table_name, {}).values())
+        self.count_val = len(self.data)
+
+    def select(self, *args, **kwargs):
+        return self
+
+    def insert(self, data, *args, **kwargs):
+        records = data if isinstance(data, list) else [data]
+        for r in records:
+            r_id = r.get("id") or r.get("case_id") or r.get("session_id") or str(uuid.uuid4())
+            _IN_MEMORY_DB[self.table_name][r_id] = r
+        return self
+
+    def update(self, data, *args, **kwargs):
+        for item in self.data:
+            item.update(data)
+        return self
+
+    def delete(self, *args, **kwargs):
+        return self
+
+    def eq(self, column, value):
+        self.data = [r for r in self.data if r.get(column) == value]
+        self.count_val = len(self.data)
+        return self
+
+    def lt(self, column, value):
+        self.data = [r for r in self.data if r.get(column, "") < str(value)]
+        self.count_val = len(self.data)
+        return self
+
+    def limit(self, count):
+        self.data = self.data[:count]
+        return self
+
+    def range(self, start, end):
+        self.data = self.data[start:end+1]
+        return self
+
+    def order(self, column, desc=False):
+        self.data.sort(key=lambda x: str(x.get(column, "")), reverse=desc)
+        return self
+
+    def execute(self):
+        class DummyResponse:
+            def __init__(self, data, count):
+                self.data = data
+                self.count = count
+        return DummyResponse(self.data, self.count_val)
+
+
+class DummySupabaseClient:
+    def table(self, table_name: str):
+        return DummyQueryBuilder(table_name)
+
+
+def get_supabase():
+    global _supabase_client
+    if _supabase_client is not None:
+        return _supabase_client
+
+    url = os.getenv("SUPABASE_URL", "")
+    key = os.getenv("SUPABASE_SERVICE_KEY") or os.getenv("SUPABASE_KEY", "")
+
+    if url and key:
+        try:
+            from supabase import create_client
+            _supabase_client = create_client(url, key)
+            logger.info("Supabase client initialized successfully")
+            return _supabase_client
+        except Exception as e:
+            logger.warning(f"Failed to initialize Supabase client: {e}. Falling back to in-memory store.")
+
+    _supabase_client = DummySupabaseClient()
+    return _supabase_client
+
+
+# ── Auth Handlers ─────────────────────────────────────────────────────────────
+
+async def register_user(req: RegisterRequest) -> TokenResponse:
+    db = get_supabase()
+    now = datetime.now(timezone.utc).isoformat()
+    user_id = str(uuid.uuid4())
+
+    try:
+        res = db.table("users").select("*").eq("email", req.email).execute()
+        if res.data:
+            raise HTTPException(status_code=400, detail="Email is already registered")
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    hashed_pw = hash_password(req.password)
+    user_row = {
+        "id": user_id,
+        "email": req.email,
+        "password_hash": hashed_pw,
+        "full_name": req.full_name,
+        "is_active": True,
+        "is_verified": False,
+        "role": "user",
+        "created_at": now,
+    }
+
+    try:
+        db.table("users").insert(user_row).execute()
+    except Exception as e:
+        logger.warning(f"Register DB insert fallback: {e}")
+        _IN_MEMORY_DB["users"][user_id] = user_row
+
+    access_token = create_access_token(user_id, req.email)
+    refresh_token = create_refresh_token(user_id)
+
+    user_resp = UserResponse(
+        id=user_id,
+        email=req.email,
+        full_name=req.full_name,
+        is_active=True,
+        is_verified=False,
+        role="user",
+        created_at=now,
+    )
+
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer",
+        expires_in=1800,
+        user=user_resp,
+    )
+
+
+async def login_user(req: LoginRequest) -> TokenResponse:
+    db = get_supabase()
+    res = db.table("users").select("*").eq("email", req.email).execute()
+    users = res.data or list(_IN_MEMORY_DB["users"].values())
+    target_user = None
+    for u in users:
+        if u.get("email") == req.email:
+            target_user = u
+            break
+
+    if not target_user or not verify_password(req.password, target_user.get("password_hash", "")):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    user_id = target_user["id"]
+    access_token = create_access_token(user_id, req.email)
+    refresh_token = create_refresh_token(user_id)
+
+    user_resp = UserResponse(
+        id=user_id,
+        email=target_user["email"],
+        full_name=target_user.get("full_name"),
+        is_active=target_user.get("is_active", True),
+        is_verified=target_user.get("is_verified", False),
+        role=target_user.get("role", "user"),
+        created_at=target_user.get("created_at", datetime.now(timezone.utc).isoformat()),
+    )
+
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer",
+        expires_in=1800,
+        user=user_resp,
+    )
+
+
+async def refresh_access_token(req: RefreshRequest) -> TokenResponse:
+    payload = decode_token(req.refresh_token)
+    if payload.get("type") != "refresh":
+        raise HTTPException(status_code=401, detail="Invalid refresh token")
+
+    user_id = payload.get("sub")
+    user = await get_user_by_id(user_id)
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+
+    new_access = create_access_token(user.id, user.email)
+    new_refresh = create_refresh_token(user.id)
+
+    return TokenResponse(
+        access_token=new_access,
+        refresh_token=new_refresh,
+        token_type="bearer",
+        expires_in=1800,
+        user=user,
+    )
+
+
+async def logout_user(user_id: str) -> None:
+    logger.info(f"User {user_id} logged out.")
+
+
+async def get_user_by_id(user_id: str) -> Optional[UserResponse]:
+    db = get_supabase()
+    res = db.table("users").select("*").eq("id", user_id).execute()
+    data = res.data or [_IN_MEMORY_DB["users"].get(user_id)] if user_id in _IN_MEMORY_DB["users"] else []
+    data = [d for d in data if d]
+    if not data:
+        return None
+    u = data[0]
+    return UserResponse(
+        id=u["id"],
+        email=u["email"],
+        full_name=u.get("full_name"),
+        is_active=u.get("is_active", True),
+        is_verified=u.get("is_verified", False),
+        role=u.get("role", "user"),
+        created_at=u.get("created_at", datetime.now(timezone.utc).isoformat()),
+    )
+
+
+async def change_user_password(user_id: str, req: ChangePasswordRequest) -> None:
+    user = await get_user_by_id(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    new_hash = hash_password(req.new_password)
+    db = get_supabase()
+    db.table("users").update({"password_hash": new_hash}).eq("id", user_id).execute()
+    if user_id in _IN_MEMORY_DB["users"]:
+        _IN_MEMORY_DB["users"][user_id]["password_hash"] = new_hash
+
+
+# ── Case Operations ────────────────────────────────────────────────────────────
+
+async def create_case(user_id: str, case_id: str, files_count: int) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    record = {
+        "case_id": case_id,
+        "user_id": user_id,
+        "status": "processing",
+        "files_count": files_count,
+        "created_at": now,
+    }
+    db = get_supabase()
+    try:
+        db.table("cases").insert(record).execute()
+    except Exception:
+        _IN_MEMORY_DB["cases"][case_id] = record
+    return record
+
+
+async def update_case(case_id: str, status_str: str, result: Optional[dict] = None, error: Optional[str] = None) -> None:
+    now = datetime.now(timezone.utc).isoformat()
+    updates: Dict[str, Any] = {"status": status_str, "updated_at": now}
+    if result:
+        updates["result"] = result
+    if error:
+        updates["error"] = error
+    if status_str in ("completed", "failed"):
+        updates["completed_at"] = now
+
+    db = get_supabase()
+    try:
+        db.table("cases").update(updates).eq("case_id", case_id).execute()
+    except Exception:
+        if case_id in _IN_MEMORY_DB["cases"]:
+            _IN_MEMORY_DB["cases"][case_id].update(updates)
+
+
+async def get_user_cases(user_id: str) -> List[dict]:
+    db = get_supabase()
+    try:
+        res = db.table("cases").select("*").eq("user_id", user_id).order("created_at", desc=True).execute()
+        if res.data:
+            return res.data
+    except Exception:
+        pass
+    return [c for c in _IN_MEMORY_DB["cases"].values() if c.get("user_id") == user_id]
+
+
+async def get_case_by_id(case_id: str, user_id: str) -> Optional[dict]:
+    db = get_supabase()
+    try:
+        res = db.table("cases").select("*").eq("case_id", case_id).eq("user_id", user_id).execute()
+        if res.data:
+            return res.data[0]
+    except Exception:
+        pass
+    case = _IN_MEMORY_DB["cases"].get(case_id)
+    if case and case.get("user_id") == user_id:
+        return case
+    return None
+
+
+# ── Chat & Session Operations ──────────────────────────────────────────────────
+
+async def create_chat_session(user_id: str, session_id: str, case_context: Optional[dict] = None) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    session_data = {
+        "session_id": session_id,
+        "user_id": user_id,
+        "is_active": True,
+        "case_context": case_context or {},
+        "created_at": now,
+    }
+    db = get_supabase()
+    try:
+        db.table("chat_sessions").insert(session_data).execute()
+    except Exception:
+        _IN_MEMORY_DB["chat_sessions"][session_id] = session_data
+    return session_data
+
+
+async def get_user_sessions(user_id: str) -> List[dict]:
+    db = get_supabase()
+    try:
+        res = db.table("chat_sessions").select("*").eq("user_id", user_id).order("created_at", desc=True).execute()
+        if res.data:
+            return res.data
+    except Exception:
+        pass
+    return [s for s in _IN_MEMORY_DB["chat_sessions"].values() if s.get("user_id") == user_id]
+
+
+async def save_chat_message(session_id: str, role: str, content: str, citations: Optional[list] = None, user_id: Optional[str] = None) -> dict:
+    msg_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    record = {
+        "id": msg_id,
+        "session_id": session_id,
+        "role": role,
+        "content": content,
+        "citations": citations or [],
+        "user_id": user_id,
+        "created_at": now,
+    }
+    db = get_supabase()
+    try:
+        db.table("chat_messages").insert(record).execute()
+    except Exception:
+        _IN_MEMORY_DB["chat_messages"][msg_id] = record
+    return record
+
+
+async def get_chat_history(session_id: str) -> List[dict]:
+    db = get_supabase()
+    try:
+        res = db.table("chat_messages").select("*").eq("session_id", session_id).order("created_at", desc=False).execute()
+        if res.data:
+            return res.data
+    except Exception:
+        pass
+    msgs = [m for m in _IN_MEMORY_DB["chat_messages"].values() if m.get("session_id") == session_id]
+    msgs.sort(key=lambda x: x.get("created_at", ""))
+    return msgs
+
+
+async def get_recent_chat_history(session_id: str, limit: int = 5) -> List[dict]:
+    history = await get_chat_history(session_id)
+    return history[-limit:]
+
+
+async def save_session_upload(session_id: str, file_name: str, file_type: str, indexed_chunks: int, metadata: Optional[dict] = None) -> dict:
+    up_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    record = {
+        "id": up_id,
+        "session_id": session_id,
+        "file_name": file_name,
+        "file_type": file_type,
+        "indexed_chunks": indexed_chunks,
+        "metadata": metadata or {},
+        "created_at": now,
+    }
+    db = get_supabase()
+    try:
+        db.table("session_uploads").insert(record).execute()
+    except Exception:
+        _IN_MEMORY_DB["session_uploads"][up_id] = record
+    return record
+
+
+async def get_session_uploads(session_id: str) -> List[dict]:
+    db = get_supabase()
+    try:
+        res = db.table("session_uploads").select("*").eq("session_id", session_id).execute()
+        if res.data:
+            return res.data
+    except Exception:
+        pass
+    return [u for u in _IN_MEMORY_DB["session_uploads"].values() if u.get("session_id") == session_id]
+
+
+async def log_audit_event(action: str, user_id: Optional[str] = None, resource_type: str = "", resource_id: str = "", metadata: Optional[dict] = None) -> dict:
+    event_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    record = {
+        "id": event_id,
+        "action": action,
+        "user_id": user_id,
+        "resource_type": resource_type,
+        "resource_id": resource_id,
+        "metadata": metadata or {},
+        "created_at": now,
+    }
+    db = get_supabase()
+    try:
+        db.table("audit_logs").insert(record).execute()
+    except Exception:
+        _IN_MEMORY_DB["audit_logs"][event_id] = record
+    return record
+
+
+async def get_audit_events(user_id: str, limit: int = 50, offset: int = 0) -> List[dict]:
+    db = get_supabase()
+    try:
+        res = db.table("audit_logs").select("*").eq("user_id", user_id).order("created_at", desc=True).range(offset, offset + limit - 1).execute()
+        if res.data:
+            return res.data
+    except Exception:
+        pass
+    events = [e for e in _IN_MEMORY_DB["audit_logs"].values() if e.get("user_id") == user_id]
+    events.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return events[offset:offset + limit]

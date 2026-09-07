@@ -19,18 +19,22 @@ eval "$(conda shell.zsh hook)"
 conda activate cybercrime
 
 # ── Configurable ports (overridable via env) ──
+GATEWAY_PORT="${PORT:-8000}"
 OCR_PORT="${OCR_PORT:-8001}"
-CLASSIFIER_PORT="${CLASSIFIER_PORT:-8004}"
-RAG_PORT="${RAG_PORT:-8003}"
 INTEGRATED_PORT="${INTEGRATED_PORT:-8002}"
+RAG_PORT="${RAG_PORT:-8003}"
+CLASSIFIER_PORT="${CLASSIFIER_PORT:-8004}"
+CHAT_PORT="${CHAT_PORT:-8005}"
 
 echo "╔══════════════════════════════════════════════════════════╗"
-echo "║           Cybercrime OCR Services Launcher              ║"
+echo "║           Cybercrime AI System Services Launcher         ║"
 echo "╠══════════════════════════════════════════════════════════╣"
+echo "║ API Gateway        → http://localhost:${GATEWAY_PORT}/docs       ║"
 echo "║ OCR Service        → http://localhost:${OCR_PORT}/docs        ║"
-echo "║ Classifier Service → http://localhost:${CLASSIFIER_PORT}/docs  ║"
-echo "║ RAG Service        → http://localhost:${RAG_PORT}/docs         ║"
 echo "║ Integrated Service → http://localhost:${INTEGRATED_PORT}/docs  ║"
+echo "║ RAG Service        → http://localhost:${RAG_PORT}/docs         ║"
+echo "║ Classifier Service → http://localhost:${CLASSIFIER_PORT}/docs  ║"
+echo "║ Chatbot Service    → http://localhost:${CHAT_PORT}/docs        ║"
 echo "╚══════════════════════════════════════════════════════════╝"
 echo ""
 
@@ -60,10 +64,12 @@ done
 sleep 1
 
 # ── Start all services ──
+start_service "gateway"    "api.app:app"             "$GATEWAY_PORT"
 start_service "ocr"        "ocr.app:app"             "$OCR_PORT"
-start_service "classifier" "classifier.app:app"      "$CLASSIFIER_PORT"
-start_service "rag"        "rag.app:app"             "$RAG_PORT"
 start_service "integrated" "integrated_service:app"  "$INTEGRATED_PORT"
+start_service "rag"        "rag.app:app"             "$RAG_PORT"
+start_service "classifier" "classifier.app:app"      "$CLASSIFIER_PORT"
+start_service "chat"       "chat.app:app"            "$CHAT_PORT"
 
 echo "╔══════════════════════════════════════════════════════════╗"
 echo "║  All services started! Logs: $LOGDIR          ║"

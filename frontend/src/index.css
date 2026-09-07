@@ -1,0 +1,548 @@
+@import url('https://fonts.googleapis.com/css2?family=Poppins:wght@100;200;300;400;500;600;700;800;900&family=Oswald:wght@100;200;300;400;500;600;700;800;900&family=JetBrains+Mono:wght@100;200;300;400;500;600;700;800&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --color-primary: #00BD7D;
+    --color-primary-light: #1AD79F;
+    --color-primary-dark: #009746;
+    --color-secondary: #00BD7D;
+    --color-success: #16A34A;
+    --color-warning: #D97706;
+    --color-danger: #DC2626;
+    --color-surface: #FFFFFF;
+    --color-text: #111827;
+    --color-text-muted: #6B7280;
+    --radius-sm: 0.375rem;
+    --radius-md: 0.625rem;
+    --radius-lg: 0.75rem;
+    --radius-xl: 1rem;
+    --shadow-perspective: 0 8px 32px rgba(0,189,125,0.12), 0 2px 8px rgba(0,0,0,0.08);
+  }
+
+  [dir="rtl"] {
+    font-family: 'Poppins', 'Cairo', 'Amiri', system-ui, sans-serif;
+  }
+
+  body {
+    @apply bg-neutral-950 text-neutral-50 font-sans antialiased;
+  }
+
+  *:focus-visible {
+    @apply outline-2 outline-offset-2 outline-primary;
+  }
+
+  ::selection {
+    @apply bg-primary/30 text-white;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    @apply bg-neutral-900;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    @apply bg-neutral-700 rounded-full hover:bg-neutral-600;
+  }
+}
+
+@layer components {
+  .perspective-card {
+    @apply bg-neutral-900/80 backdrop-blur-xl border border-neutral-800 rounded-xl
+           shadow-perspective transition-all duration-300
+           hover:shadow-perspective-lg hover:border-primary/30;
+  }
+
+  .perspective-card-elevated {
+    @apply bg-neutral-900/90 backdrop-blur-xl border border-neutral-700/50 rounded-xl
+           shadow-perspective-lg;
+  }
+
+  .perspective-card-glass {
+    @apply bg-white/5 backdrop-blur-xl border border-white/10 rounded-xl
+           hover:bg-white/10 hover:border-white/20 transition-all duration-300;
+  }
+
+  .btn-primary {
+    @apply bg-primary text-white font-semibold px-6 py-3 rounded-lg
+           hover:bg-primary-400 active:bg-primary-600
+           focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-950
+           transition-all duration-200 transform hover:scale-[1.02] active:scale-[0.98]
+           shadow-md hover:shadow-glow disabled:opacity-50 disabled:cursor-not-allowed disabled:transform-none;
+  }
+
+  .btn-secondary {
+    @apply bg-neutral-800 text-neutral-200 font-semibold px-6 py-3 rounded-lg border border-neutral-700
+           hover:bg-neutral-700 hover:border-neutral-600 active:bg-neutral-800
+           focus-visible:ring-2 focus-visible:ring-neutral-500 focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-950
+           transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .btn-outline {
+    @apply bg-transparent text-primary font-semibold px-6 py-3 rounded-lg border border-primary/50
+           hover:bg-primary/10 hover:border-primary active:bg-primary/20
+           focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-950
+           transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .btn-danger {
+    @apply bg-danger text-white font-semibold px-6 py-3 rounded-lg
+           hover:bg-danger-light active:bg-danger-dark
+           focus-visible:ring-2 focus-visible:ring-danger/50 focus-visible:ring-offset-2 focus-visible:ring-offset-neutral-950
+           transition-all duration-200 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+
+  .btn-ghost {
+    @apply bg-transparent text-neutral-400 font-medium px-4 py-2 rounded-lg
+           hover:bg-neutral-800 hover:text-neutral-200 active:bg-neutral-700
+           transition-all duration-200;
+  }
+
+  .btn-sm {
+    @apply px-3 py-1.5 text-sm;
+  }
+
+  .btn-lg {
+    @apply px-8 py-4 text-lg;
+  }
+
+  .btn-icon {
+    @apply p-2 rounded-lg inline-flex items-center justify-center;
+  }
+
+  .input-field {
+    @apply w-full bg-neutral-800/50 border border-neutral-700 rounded-lg px-4 py-3
+           text-neutral-100 placeholder-neutral-500 font-sans
+           focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20
+           hover:border-neutral-600
+           transition-all duration-200
+           disabled:opacity-50 disabled:cursor-not-allowed disabled:bg-neutral-800;
+  }
+
+  .input-error {
+    @apply border-danger focus:border-danger focus:ring-danger/20;
+  }
+
+  .input-success {
+    @apply border-success focus:border-success focus:ring-success/20;
+  }
+
+  .badge {
+    @apply inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium;
+  }
+
+  .badge-primary {
+    @apply badge bg-primary/20 text-primary-300;
+  }
+
+  .badge-success {
+    @apply badge bg-success/20 text-success-light;
+  }
+
+  .badge-warning {
+    @apply badge bg-warning/20 text-warning-light;
+  }
+
+  .badge-danger {
+    @apply badge bg-danger/20 text-danger-light;
+  }
+
+  .badge-neutral {
+    @apply badge bg-neutral-700/50 text-neutral-300;
+  }
+
+  .section-title {
+    @apply text-2xl font-display font-bold text-neutral-50 tracking-tight;
+  }
+
+  .section-subtitle {
+    @apply text-sm text-neutral-400 font-sans;
+  }
+
+  .stat-value {
+    @apply text-3xl font-display font-bold tracking-tight;
+  }
+
+  .stat-label {
+    @apply text-xs text-neutral-500 uppercase tracking-wider font-medium;
+  }
+
+  .legal-article-box {
+    @apply border-r-4 border-primary/60 bg-neutral-800/50 p-4 rounded-l-lg
+           hover:bg-neutral-800/80 transition-colors duration-200;
+  }
+
+  [dir="rtl"] .legal-article-box {
+    @apply border-r-0 border-l-4;
+  }
+
+  .timeline-line {
+    @apply absolute left-4 top-0 bottom-0 w-0.5 bg-gradient-to-b from-primary via-accent-purple to-accent-blue;
+  }
+
+  [dir="rtl"] .timeline-line {
+    @apply left-auto right-4;
+  }
+
+  .evidence-strength-strong {
+    @apply text-success-light;
+  }
+
+  .evidence-strength-medium {
+    @apply text-warning-light;
+  }
+
+  .evidence-strength-weak {
+    @apply text-danger-light;
+  }
+
+  .gradient-text {
+    @apply bg-gradient-to-r from-primary via-accent-blue to-accent-purple bg-clip-text text-transparent;
+  }
+
+  .gradient-text-warm {
+    @apply bg-gradient-to-r from-primary to-warning bg-clip-text text-transparent;
+  }
+
+  .perspective-grid {
+    background-image:
+      linear-gradient(rgba(0,189,125,0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0,189,125,0.03) 1px, transparent 1px);
+    background-size: 40px 40px;
+  }
+
+  .perspective-depth {
+    transform: perspective(1000px) rotateX(1deg);
+  }
+
+  .chat-bubble-user {
+    @apply bg-primary/20 border border-primary/30 rounded-2xl rounded-br-sm px-4 py-3;
+  }
+
+  [dir="rtl"] .chat-bubble-user {
+    @apply rounded-br-2xl rounded-bl-sm;
+  }
+
+  .chat-bubble-ai {
+    @apply bg-neutral-800 border border-neutral-700 rounded-2xl rounded-bl-sm px-4 py-3;
+  }
+
+  [dir="rtl"] .chat-bubble-ai {
+    @apply rounded-bl-2xl rounded-br-sm;
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   SweetAlert2 Theme — Cybercrime AI Design System
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* Popup container */
+.cyber-alert-popup {
+  background: #0A0A0A !important;
+  border: 1px solid #262626 !important;
+  border-radius: 1rem !important;
+  box-shadow: 0 8px 32px rgba(0, 189, 125, 0.15), 0 4px 16px rgba(0, 0, 0, 0.4) !important;
+  font-family: 'Poppins', system-ui, sans-serif !important;
+  animation: cyberAlertIn 0.4s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
+}
+
+/* Title */
+.cyber-alert-title {
+  color: #FAFAFA !important;
+  font-weight: 600 !important;
+  font-size: 1.25rem !important;
+}
+
+/* Content text */
+.cyber-alert-content {
+  color: #A3A3A3 !important;
+  font-size: 0.9rem !important;
+}
+
+/* Icon colors matching app design */
+.cyber-alert-icon {
+  &.swal2-success {
+    border-color: #00BD7D !important;
+    .swal2-success-line-tip,
+    .swal2-success-line-long {
+      background: #00BD7D !important;
+    }
+    .swal2-success-ring {
+      border-color: rgba(0, 189, 125, 0.3) !important;
+    }
+    .swal2-success-circular-line-right,
+    .swal2-success-circular-line-left {
+      background: rgba(0, 189, 125, 0.05) !important;
+    }
+  }
+  &.swal2-error {
+    border-color: #DC2626 !important;
+    .swal2-x-mark-line-left,
+    .swal2-x-mark-line-right {
+      background: #DC2626 !important;
+    }
+  }
+  &.swal2-warning {
+    border-color: #D97706 !important;
+    .swal2-mark {
+      background: #D97706 !important;
+    }
+  }
+  &.swal2-info {
+    border-color: #3B82F6 !important;
+  }
+}
+
+/* Buttons */
+.cyber-alert-btn {
+  font-family: 'Poppins', system-ui, sans-serif !important;
+  font-weight: 600 !important;
+  font-size: 0.875rem !important;
+  border-radius: 0.5rem !important;
+  padding: 0.625rem 1.5rem !important;
+  transition: all 0.2s ease !important;
+  box-shadow: none !important;
+  letter-spacing: 0.01em !important;
+}
+
+.cyber-alert-btn-confirm {
+  background: #00BD7D !important;
+  color: #fff !important;
+  &:hover {
+    background: #1AD79F !important;
+    transform: scale(1.02) !important;
+    box-shadow: 0 0 20px rgba(0, 189, 125, 0.3) !important;
+  }
+  &:active {
+    transform: scale(0.98) !important;
+  }
+}
+
+.cyber-alert-btn-cancel {
+  background: #404040 !important;
+  color: #A3A3A3 !important;
+  &:hover {
+    background: #525252 !important;
+    color: #FAFAFA !important;
+  }
+}
+
+.cyber-alert-btn-deny {
+  background: #DC2626 !important;
+  color: #fff !important;
+  &:hover {
+    background: #EF4444 !important;
+    box-shadow: 0 0 20px rgba(220, 38, 38, 0.3) !important;
+  }
+}
+
+/* Close button */
+.cyber-alert-close {
+  color: #737373 !important;
+  &:hover {
+    color: #FAFAFA !important;
+  }
+}
+
+/* Timer progress bar */
+.swal2-timer-progress-bar {
+  background: rgba(0, 189, 125, 0.4) !important;
+  height: 3px !important;
+}
+
+/* Toast mode positioning */
+.swal2-toast {
+  .cyber-alert-popup {
+    border-radius: 0.75rem !important;
+    box-shadow: 0 4px 16px rgba(0, 189, 125, 0.1), 0 2px 8px rgba(0, 0, 0, 0.3) !important;
+    animation: cyberToastIn 0.35s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
+  }
+}
+
+/* RTL support */
+[dir="rtl"] .swal2-popup {
+  direction: rtl;
+  text-align: right;
+}
+
+[dir="rtl"] .swal2-actions {
+  flex-direction: row-reverse;
+}
+
+/* ─── Animations ────────────────────────────────────────────────────── */
+
+@keyframes cyberAlertIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.85) translateY(-20px);
+    filter: blur(4px);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.03) translateY(0);
+    filter: blur(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+    filter: blur(0);
+  }
+}
+
+@keyframes cyberToastIn {
+  0% {
+    opacity: 0;
+    transform: translateX(100%) scale(0.9);
+  }
+  60% {
+    opacity: 1;
+    transform: translateX(-5%) scale(1.02);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+/* New smooth animations for Swal2 show/hide */
+.swal2-animate-show {
+  animation: cyberAlertIn 0.4s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
+}
+
+.swal2-animate-hide {
+  animation: cyberAlertOut 0.3s cubic-bezier(0.4, 0, 0.2, 1) forwards !important;
+}
+
+.swal2-toast-animate-show {
+  animation: cyberToastIn 0.35s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
+}
+
+.swal2-toast-animate-hide {
+  animation: cyberToastOut 0.25s cubic-bezier(0.4, 0, 0.2, 1) forwards !important;
+}
+
+.swal2-backdrop-show {
+  animation: cyberBackdropIn 0.3s ease-out !important;
+}
+
+.swal2-backdrop-hide {
+  animation: cyberBackdropOut 0.25s ease-in forwards !important;
+}
+
+/* Cyber Toast Popup Styling */
+.cyber-toast-popup {
+  background: rgba(10, 10, 10, 0.98) !important;
+  border: 1px solid #262626 !important;
+  border-radius: 0.75rem !important;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 189, 125, 0.1) !important;
+  backdrop-filter: blur(20px) !important;
+  -webkit-backdrop-filter: blur(20px) !important;
+}
+
+.cyber-toast-popup.swal2-success {
+  border-color: rgba(0, 189, 125, 0.4) !important;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 0 20px rgba(0, 189, 125, 0.15) !important;
+}
+
+.cyber-toast-popup.swal2-error {
+  border-color: rgba(220, 38, 38, 0.4) !important;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 0 20px rgba(220, 38, 38, 0.15) !important;
+}
+
+.cyber-toast-popup.swal2-warning {
+  border-color: rgba(217, 119, 6, 0.4) !important;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 0 20px rgba(217, 119, 6, 0.15) !important;
+}
+
+.cyber-toast-title {
+  font-size: 0.95rem !important;
+  font-weight: 500 !important;
+  color: #FAFAFA !important;
+  letter-spacing: 0.01em !important;
+}
+
+.cyber-toast-icon {
+  transform: scale(0.85) !important;
+}
+
+.cyber-toast-progress {
+  background: rgba(0, 189, 125, 0.5) !important;
+  height: 3px !important;
+  border-radius: 0 0 0.75rem 0.75rem !important;
+}
+
+.cyber-toast-popup.swal2-error .cyber-toast-progress {
+  background: rgba(220, 38, 38, 0.5) !important;
+}
+
+.cyber-toast-popup.swal2-warning .cyber-toast-progress {
+  background: rgba(217, 119, 6, 0.5) !important;
+}
+
+/* Animation Keyframes */
+@keyframes cyberAlertOut {
+  0% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.9) translateY(-10px);
+    filter: blur(4px);
+  }
+}
+
+@keyframes cyberToastOut {
+  0% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(100%) scale(0.9);
+  }
+}
+
+@keyframes cyberBackdropIn {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes cyberBackdropOut {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* Toast close button styling */
+.swal2-toast .swal2-close {
+  color: #737373 !important;
+  font-size: 1.2rem !important;
+  transition: all 0.2s ease !important;
+  margin-top: -2px !important;
+}
+
+.swal2-toast .swal2-close:hover {
+  color: #FAFAFA !important;
+  transform: scale(1.1) !important;
+}
+
+/* Improved backdrop with blur effect */
+.swal2-backdrop-show {
+  backdrop-filter: blur(4px) !important;
+  -webkit-backdrop-filter: blur(4px) !important;
+}

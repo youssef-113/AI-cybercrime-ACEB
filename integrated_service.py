@@ -17,6 +17,7 @@ for p in [PROJECT_ROOT, OCR_DIR, VERIFICATION_DIR, RAG_DIR, PDF_DIR]:
 
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import uvicorn
 
@@ -24,6 +25,14 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("integrated")
 
 app = FastAPI(title="Integrated OCR + RAG + Verification Service", version="2.1.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/")
@@ -125,9 +134,9 @@ class IntegratedResponse(BaseModel):
 # ── Helpers ──────────────────────────────────────────────────────────
 
 def _run_ocr(content: bytes, filename: str) -> tuple:
-    from ocr_engine import get_ocr_engine
-    from reasoning import reason_text, build_ocr_response
-    from arabic_utils import normalize_arabic_text
+    from ocr.ocr_engine import get_ocr_engine
+    from ocr.reasoning import reason_text, build_ocr_response
+    from ocr.arabic_utils import normalize_arabic_text
 
     if filename.lower().endswith(".txt"):
         text = content.decode("utf-8", errors="ignore")
@@ -189,7 +198,7 @@ def _run_rag(ocr_results: OCRResult, top_k: int, tenant_id: str, classification:
     return relevant_laws, citation_validation
 
 
-def _run_verification(
+async def _run_verification(
     ocr_results: OCRResult, relevant_laws: list,
     filename: str, user_id: str = None, source_case_id: str = None, session_id: str = None,
 ) -> tuple:
@@ -200,7 +209,7 @@ def _run_verification(
     store = SQLiteStore()
     case_id = str(uuid.uuid4())
 
-    verification_data = asyncio.run(run_verification_graph(
+    verification_data = await run_verification_graph(
         evidence_text=ocr_results.clean_text,
         entities=ocr_results.entities.model_dump(),
         classification={
@@ -218,7 +227,7 @@ def _run_verification(
         }],
         case_id=case_id, store=store,
         user_id=user_id, source_case_id=source_case_id, session_id=session_id,
-    ))
+    )
 
     verification_result = VerificationResult(
         case_id=case_id,
@@ -248,7 +257,7 @@ def _run_verification(
 
 def _generate_pdf_report(case_id: str, filename: str, ocr_results: OCRResult,
                           relevant_laws: list, verification: VerificationResult) -> str:
-    from generate import generate_complaint_pdf
+    from pdf.generate import generate_complaint_pdf
     import os
 
     outputs_dir = os.getenv("OUTPUTS_DIR", "/mnt/F/projects/ocr/outputs")
@@ -304,7 +313,7 @@ async def health():
     ocr_ok = rag_ok = verification_ok = pdf_ok = False
 
     try:
-        from ocr_engine import get_ocr_engine
+        from ocr.ocr_engine import get_ocr_engine
         get_ocr_engine()
         ocr_ok = True
     except Exception as e:
@@ -323,7 +332,7 @@ async def health():
         logger.warning("Verification check: %s", e)
 
     try:
-        from generate import generate_complaint_pdf
+        from pdf.generate import generate_complaint_pdf
         pdf_ok = True
     except Exception as e:
         logger.warning("PDF generation check: %s", e)
@@ -393,7 +402,7 @@ async def analyze_with_verification(
     verification_result = None
     case_id = ""
     try:
-        verification_result, case_id = _run_verification(
+        verification_result, case_id = await _run_verification(
             ocr_results, relevant_laws, filename,
             user_id=user_id, source_case_id=source_case_id, session_id=session_id,
         )

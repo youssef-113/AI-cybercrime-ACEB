@@ -1,4 +1,5 @@
 """API Gateway - Main Orchestrator (Port 8000)"""
+from fastapi import status
 from fastapi import APIRouter, UploadFile, File, BackgroundTasks, HTTPException, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from pydantic import BaseModel, validator
@@ -1356,7 +1357,7 @@ async def ocr_job_upload(
         resp = await call_microservice(
             "ocr",
             "POST",
-            f"{SERVICE_URLS['ocr']}/api/v1/ocr/upload",
+            f"{SERVICE_URLS['ocr']}/ocr/jobs/upload",
             files={"file": (file.filename, file_bytes, file.content_type)},
             timeout=30.0,
         )
@@ -1375,7 +1376,7 @@ async def ocr_job_status(
         resp = await call_microservice(
             "ocr",
             "GET",
-            f"{SERVICE_URLS['ocr']}/api/v1/ocr/status/{job_id}",
+            f"{SERVICE_URLS['ocr']}/ocr/jobs/{job_id}",
             timeout=10.0,
         )
         return resp.json()
@@ -1393,7 +1394,7 @@ async def ocr_job_result(
         resp = await call_microservice(
             "ocr",
             "GET",
-            f"{SERVICE_URLS['ocr']}/api/v1/ocr/result/{job_id}",
+            f"{SERVICE_URLS['ocr']}/ocr/jobs/{job_id}/result",
             timeout=10.0,
         )
         return resp.json()
@@ -1413,7 +1414,7 @@ async def ocr_job_retry(
         resp = await call_microservice(
             "ocr",
             "POST",
-            f"{SERVICE_URLS['ocr']}/api/v1/ocr/retry/{job_id}",
+            f"{SERVICE_URLS['ocr']}/ocr/jobs/{job_id}/retry",
             timeout=15.0,
         )
         return resp.json()

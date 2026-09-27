@@ -86,7 +86,7 @@ async def _ocr_process(content: bytes, filename: str) -> OCRResponse:
         qwen_data = reason_text(clean) if clean.strip() else None
         response = build_ocr_response(text, clean, qwen_data)
         response.document_language = detect_language(text)
-        store_ocr_result(response, document_id=filename)
+        await asyncio.to_thread(store_ocr_result, response, document_id=filename)
         return response
 
     engine = get_ocr_engine()
@@ -125,7 +125,7 @@ async def _ocr_process(content: bytes, filename: str) -> OCRResponse:
     if response.document_language == "unknown" and lang:
         response.document_language = lang
 
-    store_ocr_result(response, document_id=filename)
+    await asyncio.to_thread(store_ocr_result, response, document_id=filename)
 
     return response
 
@@ -134,7 +134,7 @@ async def _ocr_process(content: bytes, filename: str) -> OCRResponse:
 async def health() -> Dict[str, Any]:
     engine = get_ocr_engine()
     engine_metrics = engine.get_metrics()
-    ch = chroma_health()
+    ch = await asyncio.to_thread(chroma_health)
 
     status = "healthy" if engine_metrics.get("initialized") else "degraded"
 
@@ -176,7 +176,7 @@ async def engines_status() -> Dict[str, Any]:
         "qwen": {
             "available": True,
         },
-        "chroma": chroma_health(),
+        "chroma": await asyncio.to_thread(chroma_health),
     }
 
 

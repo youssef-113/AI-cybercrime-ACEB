@@ -177,7 +177,7 @@ limiter = Limiter(key_func=get_rate_limit_key)
 # /chat. The gateway therefore proxies to itself over HTTP. Defaults below
 # target the local monolith; docker-compose overrides them to the `backend`
 # service host so the celery worker (separate container) can reach the API too.
-_SELF = os.getenv("MONOLITH_BASE_URL", "https://cyber-crime-production.up.railway.app")
+_SELF = os.getenv("MONOLITH_BASE_URL", "http://localhost:8000")
 SERVICE_URLS = {
     "ocr": os.getenv("OCR_SERVICE_URL", f"{_SELF}/ocr"),
     "classifier": os.getenv("CLASSIFIER_SERVICE_URL", f"{_SELF}/classifier"),
@@ -266,12 +266,17 @@ async def health():
         health_status["database"] = "disconnected"
         health_status["supabase"] = f"error: {str(e)}"
 
-    for name, url in SERVICE_URLS.items():
+    async def _check_service(name: str, url: str):
         try:
-            resp = await call_microservice(name, "GET", f"{url}/health", timeout=5.0)
-            health_status["services"][name] = "healthy" if resp.status_code == 200 else "unhealthy"
+            resp = await call_microservice(name, "GET", f"{url}/health", timeout=10.0)
+            return name, ("healthy" if resp.status_code == 200 else "unhealthy")
         except ServiceCallError:
-            health_status["services"][name] = "unreachable"
+            return name, "unreachable"
+
+    # Probe concurrently so one slow cold-start (model loading) doesn't
+    # serialize the whole check.
+    results = await asyncio.gather(*[_check_service(n, u) for n, u in SERVICE_URLS.items()])
+    health_status["services"] = dict(results)
 
     return health_status
 
@@ -686,7 +691,8 @@ async def get_case(
         case["result"] = result
         for key in ("classification", "score", "verification", "ocr", "articles",
                     "entities", "rag_meta", "timeline", "pipeline_status",
-                    "files_processed", "ocr_confidence"):
+                    "files_processed", "ocr_confidence", "evidence_text",
+                    "evidence_blocks"):
             if key in result:
                 case[key] = result[key]
     return case
@@ -701,7 +707,8 @@ async def list_cases(user_id: str = Depends(get_current_user_id)):
             c["result"] = result
             for key in ("classification", "score", "verification", "ocr", "articles",
                         "entities", "rag_meta", "timeline", "pipeline_status",
-                        "files_processed", "ocr_confidence"):
+                        "files_processed", "ocr_confidence", "evidence_text",
+                        "evidence_blocks"):
                 if key in result:
                     c[key] = result[key]
     return raw_cases
@@ -739,8 +746,8 @@ async def download_pdf(
             json_payload={
                 "case_id": case_id,
                 "crime_type": classification.get("crime_type", "unknown"),
-                "evidence_summary": result.get("ocr", {}).get("avg_confidence", ""),
-                "timeline": result.get("timeline", verification.get("timeline", [])),
+                "evidence_summary": (result.get("evidence_text", "") or classification.get("reasoning", ""))[:500],
+                "timeline": timeline_events(result.get("timeline", verification.get("timeline", []))),
                 "law_articles": result.get("articles", []),
                 "score": result.get("score", {}).get("total_score", 0),
                 "grade": result.get("score", {}).get("grade", "C"),
@@ -1004,17 +1011,22 @@ async def chat(
     # Save user message
     await save_chat_message(session_id, "user", user_message, user_id=user_id)
 
-    # ── Retrieve Recent Chat History (last 5 messages for context) ─────────────────
-    recent_history = await get_recent_chat_history(session_id, limit=5)
+    # ── Retrieve Recent Chat History (for context) ─────────────────
+    # Pair strictly by role; the message just saved above is a trailing
+    # unpaired user message and is intentionally left out.
+    recent_history = await get_recent_chat_history(session_id, limit=11)
     history_pairs = []
-    for i in range(0, len(recent_history) - 1, 2):
-        user_msg = recent_history[i] if recent_history[i].get("role") == "user" else None
-        assistant_msg = recent_history[i + 1] if recent_history[i + 1].get("role") == "assistant" else None
-        if user_msg and assistant_msg:
-            history_pairs.append({
-                "user": user_msg.get("content", ""),
-                "assistant": assistant_msg.get("content", ""),
-            })
+    pending_user = None
+    for msg in recent_history:
+        role = msg.get("role")
+        content = msg.get("content", "")
+        if role == "user":
+            if pending_user is not None:
+                history_pairs.append({"user": pending_user, "assistant": ""})
+            pending_user = content
+        elif role == "assistant" and pending_user is not None:
+            history_pairs.append({"user": pending_user, "assistant": content})
+            pending_user = None
 
     # ── Retrieve from User's Personal RAG Collection ─────────────────
     user_documents = []
@@ -1072,6 +1084,8 @@ async def chat(
         ]
 
     # Forward to chatbot service with history
+    import time as _time
+    _chat_start = _time.perf_counter()
     try:
         resp = await call_microservice(
             "chatbot",
@@ -1095,6 +1109,13 @@ async def chat(
     reply_text = reply_data.get("reply", "")
     citations = reply_data.get("citations", [])
     await save_chat_message(session_id, "assistant", reply_text, citations, user_id=user_id)
+
+    # Fill in metadata the frontend expects (chat service may not return these)
+    reply_data.setdefault("session_id", session_id)
+    reply_data.setdefault("confidence_score", None)
+    reply_data.setdefault("model_used", "unknown")
+    reply_data.setdefault("tokens_used", None)
+    reply_data.setdefault("latency_ms", round((_time.perf_counter() - _chat_start) * 1000, 1))
 
     return reply_data
 
@@ -1142,7 +1163,7 @@ async def chat_upload_documents(
                 files={"file": (file.filename, file_bytes, file.content_type)},
                 timeout=60.0,
             )
-            ocr_results.append(resp.json())
+            ocr_results.append(normalize_ocr_response(resp.json(), file.filename or "unknown"))
         except ServiceCallError as e:
             logger.error(f"OCR failed for {file.filename}: {e}")
 
@@ -1166,8 +1187,8 @@ async def chat_upload_documents(
                 file_type=file.content_type or "application/octet-stream",
                 indexed_chunks=indexed_count,
                 metadata={
-                    "ocr_text_length": len(ocr_data.get("text", "")) if isinstance(ocr_data, dict) else 0,
-                    "ocr_entities_count": len(ocr_data.get("entities", [])) if isinstance(ocr_data, dict) else 0,
+                    "ocr_text_length": len(ocr_data.get("normalized_text", "") or "") if isinstance(ocr_data, dict) else 0,
+                    "ocr_entities_count": sum(len(v) for v in ocr_data.get("entities", {}).values() if isinstance(v, list)) if isinstance(ocr_data, dict) else 0,
                 }
             )
 
@@ -1278,10 +1299,8 @@ async def ocr_extract(
             timeout=60.0,
         )
         result = resp.json()
-        conf    = result.get("avg_confidence", 0)
-        engine  = result.get("processing_metadata", {}).get("engine_used", "unknown")
-        fallback = result.get("processing_metadata", {}).get("fallback_triggered", False)
-        logger.info(f"OCR extract: file={file.filename} engine={engine} confidence={conf} fallback={fallback}")
+        conf = result.get("confidence", result.get("avg_confidence", 0))
+        logger.info(f"OCR extract: file={file.filename} confidence={conf} language={result.get('document_language', 'unknown')}")
         return result
     except ServiceCallError as e:
         logger.error(f"OCR extract failed: file={file.filename} error={e}")
@@ -1317,7 +1336,7 @@ async def ocr_extract_batch(
             timeout=120.0,
         )
         result = resp.json()
-        logger.info(f"OCR batch: files={len(files)} confidence={result.get('avg_confidence', 0)}")
+        logger.info(f"OCR batch: files={len(files)} processed={result.get('total_processed', 0)}")
         return result
     except ServiceCallError as e:
         logger.error(f"OCR batch failed: files={len(files)} error={e}")
@@ -1357,7 +1376,7 @@ async def ocr_job_upload(
         resp = await call_microservice(
             "ocr",
             "POST",
-            f"{SERVICE_URLS['ocr']}/ocr/jobs/upload",
+            f"{SERVICE_URLS['ocr']}/jobs/upload",
             files={"file": (file.filename, file_bytes, file.content_type)},
             timeout=30.0,
         )
@@ -1376,7 +1395,7 @@ async def ocr_job_status(
         resp = await call_microservice(
             "ocr",
             "GET",
-            f"{SERVICE_URLS['ocr']}/ocr/jobs/{job_id}",
+            f"{SERVICE_URLS['ocr']}/jobs/{job_id}",
             timeout=10.0,
         )
         return resp.json()
@@ -1394,7 +1413,7 @@ async def ocr_job_result(
         resp = await call_microservice(
             "ocr",
             "GET",
-            f"{SERVICE_URLS['ocr']}/ocr/jobs/{job_id}/result",
+            f"{SERVICE_URLS['ocr']}/jobs/{job_id}/result",
             timeout=10.0,
         )
         return resp.json()
@@ -1414,7 +1433,7 @@ async def ocr_job_retry(
         resp = await call_microservice(
             "ocr",
             "POST",
-            f"{SERVICE_URLS['ocr']}/ocr/jobs/{job_id}/retry",
+            f"{SERVICE_URLS['ocr']}/jobs/{job_id}/retry",
             timeout=15.0,
         )
         return resp.json()
@@ -1597,6 +1616,51 @@ async def process_pipeline(case_id: str, files: List[UploadFile], user_id: str):
         })
         await update_case(case_id, "failed", error=str(e))
 
+def normalize_ocr_response(data: dict, filename: str = "unknown") -> dict:
+    """Map the OCR service response (ocr/models.py OCRResponse) onto the
+    field names the pipeline consumes internally
+    (full_text/normalized_text/avg_confidence/evidence_blocks/...)."""
+    data = data or {}
+    raw_text = data.get("raw_text", "")
+    clean_text = data.get("clean_text", "") or raw_text
+    entities = data.get("entities", {}) or {}
+    if hasattr(entities, "model_dump"):
+        entities = entities.model_dump()
+
+    # The OCR service does not return blocks; synthesize one per file so that
+    # RAG indexing, verification and per-file metadata keep working.
+    blocks = [{
+        "file_name": filename,
+        "block_id": f"{filename}_0",
+        "raw_text": raw_text,
+        "normalized_text": clean_text,
+    }] if clean_text else []
+
+    return {
+        "full_text": raw_text,
+        "normalized_text": clean_text,
+        "entities": entities,
+        "avg_confidence": data.get("confidence", 0.0),
+        "evidence_blocks": blocks,
+        "processing_metadata": {
+            "engine_used": data.get("engine", "ocr_service"),
+            "fallback_triggered": False,
+            "confidence_score": {"confidence": data.get("confidence", 0.0)},
+        },
+        "language": data.get("document_language", "unknown"),
+        "summary": data.get("summary", ""),
+        "timeline": data.get("timeline", []),
+    }
+
+
+def timeline_events(timeline) -> list:
+    """Verification returns a timeline dict with gap analysis; the PDF service
+    and stored results expect a plain list of events."""
+    if isinstance(timeline, dict):
+        return timeline.get("events", [])
+    return timeline or []
+
+
 async def index_user_documents(ocr_results: list, user_id: str, case_id: str) -> dict:
     """Index OCR'd user documents into RAG for chatbot retrieval."""
     import logging
@@ -1693,7 +1757,7 @@ async def run_pipeline(case_id: str, files: List[UploadFile], user_id: str = "de
                 files={"file": (file.filename, file_bytes, file.content_type)},
                 timeout=60.0,
             )
-            ocr_data = resp.json()
+            ocr_data = normalize_ocr_response(resp.json(), file.filename or "unknown")
             ocr_results.append(ocr_data)
             ocr_blocks.extend(ocr_data.get("evidence_blocks", []))
             meta = ocr_data.get("processing_metadata", {})
@@ -1706,7 +1770,7 @@ async def run_pipeline(case_id: str, files: List[UploadFile], user_id: str = "de
         except Exception as e:
             logger.error(f"OCR failed for {file.filename}: {e}")
             errors.append({"stage": "ocr", "file": file.filename, "error": str(e)})
-            ocr_results.append({"full_text": "", "normalized_text": "", "entities": {}, "avg_confidence": 0, "evidence_blocks": [], "processing_metadata": {}, "language": "unknown"})
+            ocr_results.append({"full_text": "", "normalized_text": "", "entities": {}, "avg_confidence": 0, "evidence_blocks": [], "processing_metadata": {}, "language": "unknown", "summary": "", "timeline": []})
 
     # Combine OCR results
     combined_text = " ".join([r.get("full_text", "") or r.get("normalized_text", "") for r in ocr_results]).strip()
@@ -1818,10 +1882,11 @@ async def run_pipeline(case_id: str, files: List[UploadFile], user_id: str = "de
         "status": "NEEDS_USER_REVIEW",
         "rounds": 0,
         "final_score": 0,
+        "grade": "WEAK",
         "score_breakdown": {"grade": "WEAK", "explicit_threat_found": 0, "financial_demand_found": 0, "contact_identified": 0, "multiple_evidence_files": 0, "ocr_confidence_high": 0, "law_articles_retrieved": 0, "date_timestamp_found": 0},
-        "timeline": [],
-        "details": [],
-        "missing_evidence": classification.get("missing_evidence", []),
+            "timeline": [],
+            "round_details": [],
+            "missing_evidence": classification.get("missing_evidence", []),
     }
     if combined_text and articles:
         try:
@@ -1862,13 +1927,15 @@ async def run_pipeline(case_id: str, files: List[UploadFile], user_id: str = "de
         "articles": articles,
         "rag_meta": rag_meta,
         "verification": {
+            "case_id": verification.get("case_id"),
             "status": verification.get("status", "NEEDS_USER_REVIEW"),
             "rounds": verification.get("rounds", 0),
             "rounds_left": max(0, 3 - verification.get("rounds", 0)),
             "final_score": verification.get("final_score", 0),
+            "grade": verification.get("grade", verification.get("score_breakdown", {}).get("grade", "WEAK")),
             "score_breakdown": verification.get("score_breakdown", {}),
             "timeline": verification.get("timeline", []),
-            "round_details": verification.get("details", []),
+            "round_details": verification.get("round_details", verification.get("details", [])),
             "missing_evidence": verification.get("missing_evidence", classification.get("missing_evidence", [])),
         },
         "score": {
@@ -1877,6 +1944,8 @@ async def run_pipeline(case_id: str, files: List[UploadFile], user_id: str = "de
             "breakdown": verification.get("score_breakdown", {}),
         },
         "timeline": verification.get("timeline", []),
+        "evidence_text": combined_text[:5000],
+        "evidence_blocks": ocr_blocks,
         "ocr": ocr_metadata,
         "ocr_confidence": round(avg_confidence, 3),
         "files_processed": len(files),
@@ -1897,10 +1966,22 @@ async def run_pipeline(case_id: str, files: List[UploadFile], user_id: str = "de
     return result
 
 def merge_entities(entities_list: list) -> dict:
-    """Merge entities from multiple files"""
-    merged = {"phones": [], "amounts": [], "dates": [], "accounts": [], "emails": [], "urls": [], "ibans": []}
+    """Merge entities from multiple files. Keys mirror the OCR service's
+    EntityCollection (ocr/models.py)."""
+    merged = {
+        "persons": [], "phones": [], "emails": [], "urls": [],
+        "social_accounts": [], "bank_accounts": [], "iban": [],
+        "amounts": [], "dates": [], "ids": [], "case_numbers": [],
+        "addresses": [], "nationalities": [],
+    }
 
     for entities in entities_list:
+        entities = entities or {}
+        # Accept legacy aliases used by older OCR payloads
+        aliases = {"accounts": "bank_accounts", "ibans": "iban"}
+        for alias, canonical in aliases.items():
+            if alias in entities and entities[alias]:
+                entities = {**entities, canonical: entities.get(canonical, []) + entities[alias]}
         for key in merged:
             if key in entities:
                 existing = {e.get("value", e) if isinstance(e, dict) else e for e in merged[key]}
@@ -1965,26 +2046,38 @@ async def admin_get_user(user_id: str, current_admin: UserResponse = Depends(get
     return result.data[0]
 
 
+class AdminUpdateUserRequest(BaseModel):
+    """Allowed fields for admin user update. Prevents mass assignment."""
+    full_name: Optional[str] = None
+    is_active: Optional[bool] = None
+    is_verified: Optional[bool] = None
+    role: Optional[str] = None  # Only "user" or "admin"
+
+    @validator("role")
+    def validate_role(cls, v):
+        if v is not None and v not in ("user", "admin"):
+            raise ValueError("role must be 'user' or 'admin'")
+        return v
+
+
 @router.put("/admin/users/{user_id}")
 async def admin_update_user(
     user_id: str,
-    update_data: dict,
+    update_data: AdminUpdateUserRequest,
     current_admin: UserResponse = Depends(get_current_admin)
 ):
     """Update user information (admin only)"""
     db = get_supabase()
-    
-    # Prevent changing role (only admins can be admins)
-    if "role" in update_data and update_data["role"] != "admin":
-        raise HTTPException(
-            status_code=403,
-            detail="Only admin role is allowed"
-        )
-    
-    result = db.table("users").update(update_data).eq("id", user_id).execute()
+
+    # Build only the fields that were explicitly provided
+    updates = {k: v for k, v in update_data.dict(exclude_none=True).items()}
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields to update")
+
+    result = db.table("users").update(updates).eq("id", user_id).execute()
     if not result.data:
         raise HTTPException(status_code=404, detail="User not found")
-    
+
     return result.data[0]
 
 

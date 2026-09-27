@@ -15,8 +15,8 @@ if [ -f .env ]; then
 fi
 
 # ── Activate conda environment ──
-eval "$(conda shell.zsh hook)"
-conda activate cybercrime
+eval "$(conda shell.bash hook 2>/dev/null || conda shell.zsh hook 2>/dev/null)" || true
+conda activate cybercrime || true
 
 # ── Configurable ports (overridable via env) ──
 GATEWAY_PORT="${PORT:-8000}"
@@ -42,6 +42,8 @@ echo ""
 LOGDIR="$PROJECT_DIR/logs"
 mkdir -p "$LOGDIR"
 
+PYTHON_EXEC="${CONDA_PREFIX:-/home/joe/.conda/envs/cybercrime}/bin/python3"
+
 # ── Helper to start a service in background ──
 start_service() {
     local name=$1
@@ -50,7 +52,7 @@ start_service() {
     local logfile="$LOGDIR/${name}.log"
     echo "Starting $name on port $port ..."
     cd "$PROJECT_DIR"
-    nohup uvicorn "$app_path" --host 0.0.0.0 --port "$port" > "$logfile" 2>&1 &
+    nohup "$PYTHON_EXEC" -m uvicorn "$app_path" --host 0.0.0.0 --port "$port" > "$logfile" 2>&1 &
     local pid=$!
     echo "$pid" > "$LOGDIR/${name}.pid"
     echo "$name started (PID $pid)"

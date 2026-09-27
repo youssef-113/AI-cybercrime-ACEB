@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
@@ -22,12 +23,18 @@ except ImportError:
 CHROMA_HOST = os.getenv("CHROMA_HOST", "localhost")
 CHROMA_PORT = int(os.getenv("CHROMA_PORT", "8000"))
 CHROMA_COLLECTION = os.getenv("CHROMA_COLLECTION", "evidence")
-CHROMA_USE_PERSISTENT = os.getenv("CHROMA_PERSISTENT", "false").lower() == "true"
-CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./chroma_data")
+# Default to a local persistent store: an HTTP client pointed at the API
+# gateway port would self-connect and deadlock the single-process event loop.
+CHROMA_USE_PERSISTENT = os.getenv("CHROMA_PERSISTENT", "true").lower() == "true"
+CHROMA_PERSIST_DIR = os.getenv(
+    "CHROMA_PERSIST_DIR",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "chroma_data"),
+)
 
 _client = None
 _collection = None
 _embedder = None
+_init_lock = threading.Lock()
 
 
 def _ensure_connection() -> None:
@@ -37,28 +44,31 @@ def _ensure_connection() -> None:
     if not CHROMA_AVAILABLE:
         return
 
-    try:
-        if CHROMA_USE_PERSISTENT:
-            _client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
-            logger.info("ChromaDB persistent client at %s", CHROMA_PERSIST_DIR)
-        else:
-            _client = chromadb.HttpClient(host=CHROMA_HOST, port=CHROMA_PORT)
-            logger.info("ChromaDB HTTP client at %s:%s", CHROMA_HOST, CHROMA_PORT)
-
-        _collection = _client.get_or_create_collection(CHROMA_COLLECTION)
-        _embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
-        logger.info("ChromaDB connected \u2014 collection=%s", CHROMA_COLLECTION)
-    except Exception as exc:
-        logger.warning("ChromaDB %s failed (%s) \u2014 trying in-memory", "persistent" if CHROMA_USE_PERSISTENT else "HTTP", exc)
+    with _init_lock:
+        if _collection is not None:
+            return
         try:
-            _client = chromadb.EphemeralClient()
+            if CHROMA_USE_PERSISTENT:
+                _client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)
+                logger.info("ChromaDB persistent client at %s", CHROMA_PERSIST_DIR)
+            else:
+                _client = chromadb.HttpClient(host=CHROMA_HOST, port=CHROMA_PORT)
+                logger.info("ChromaDB HTTP client at %s:%s", CHROMA_HOST, CHROMA_PORT)
+
             _collection = _client.get_or_create_collection(CHROMA_COLLECTION)
             _embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
-            logger.info("ChromaDB in-memory fallback \u2014 collection=%s", CHROMA_COLLECTION)
-        except Exception as exc2:
-            logger.warning("ChromaDB unavailable (%s) \u2014 continuing without indexing", exc2)
-            _client = None
-            _collection = None
+            logger.info("ChromaDB connected \u2014 collection=%s", CHROMA_COLLECTION)
+        except Exception as exc:
+            logger.warning("ChromaDB %s failed (%s) \u2014 trying in-memory", "persistent" if CHROMA_USE_PERSISTENT else "HTTP", exc)
+            try:
+                _client = chromadb.EphemeralClient()
+                _collection = _client.get_or_create_collection(CHROMA_COLLECTION)
+                _embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+                logger.info("ChromaDB in-memory fallback \u2014 collection=%s", CHROMA_COLLECTION)
+            except Exception as exc2:
+                logger.warning("ChromaDB unavailable (%s) \u2014 continuing without indexing", exc2)
+                _client = None
+                _collection = None
 
 
 def is_available() -> bool:

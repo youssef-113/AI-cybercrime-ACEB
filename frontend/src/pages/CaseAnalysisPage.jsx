@@ -153,9 +153,9 @@ export default function CaseAnalysisPage() {
     if (result?.case_id) {
       try {
         await download(result.case_id)
-        toastSuccess('PDF downloaded!')
+        alerts.success('✅ PDF Downloaded', 'Your report has been saved successfully.')
       } catch {
-        toastError('Download failed')
+        alerts.error('❌ Download Failed', 'Could not download the PDF report. Please try again.')
       }
     }
   }
@@ -273,6 +273,9 @@ function ResultView({ result, onDownload, onReset, downloading }) {
 
   // ── OCR engine display helpers ──────────────────────────────────────────
   const ENGINE_LABELS = {
+    ocr_service:        { en: 'OCR Service',             ar: 'خدمة التعرف على النص' },
+    surya:              { en: 'Surya OCR',               ar: 'Surya OCR'             },
+    tesseract:          { en: 'Tesseract OCR',           ar: 'Tesseract OCR'         },
     groq_vision:        { en: 'Groq Vision API',        ar: 'Groq Vision API (أساسي)' },
     paddleocr:          { en: 'PaddleOCR (fallback)',   ar: 'PaddleOCR (بديل)'      },
     groq_understanding: { en: 'Groq AI (layer 3)',      ar: 'Groq AI (طبقة الفهم)'  },
@@ -280,7 +283,7 @@ function ResultView({ result, onDownload, onReset, downloading }) {
     none:               { en: 'None',                   ar: 'لا يوجد'               },
   }
   const _engineLabel = (eng) => {
-    const lbl = ENGINE_LABELS[eng] || { en: eng, ar: eng }
+    const lbl = ENGINE_LABELS[eng] || ENGINE_LABELS[String(eng).replace('-', '_')] || { en: eng, ar: eng }
     return language === 'ar' ? lbl.ar : lbl.en
   }
 
@@ -464,7 +467,8 @@ function ResultView({ result, onDownload, onReset, downloading }) {
                 { icon: Phone, labelKey: 'analysis.phones', items: result.entities.phones || [] },
                 { icon: DollarSign, labelKey: 'analysis.amounts', items: result.entities.amounts || [] },
                 { icon: Clock, labelKey: 'analysis.dates', items: result.entities.dates || [] },
-                { icon: User, labelKey: 'analysis.accounts', items: result.entities.accounts || [] },
+                { icon: User, labelKey: 'analysis.accounts', items: result.entities.bank_accounts || result.entities.accounts || [] },
+                { icon: DollarSign, labelKey: 'analysis.ibans', items: result.entities.iban || result.entities.ibans || [] },
               ].map(({ icon: Icon, labelKey, items }) => (
                 <div key={labelKey} className="bg-neutral-800/50 rounded-lg p-4">
                   <div className="flex items-center gap-2 mb-3">
@@ -528,7 +532,7 @@ function ResultView({ result, onDownload, onReset, downloading }) {
                   <span className="text-sm font-semibold text-primary">
                     {language === 'ar' ? 'المادة' : 'Article'} {article.article_number} — {language === 'ar' ? 'القانون' : 'Law'} {article.law}
                   </span>
-                  <Badge variant="primary">{Math.round((1 - article.relevance_score) * 100)}% match</Badge>
+                  <Badge variant="primary">{Math.round((article.relevance_score || 0) * 100)}% match</Badge>
                 </div>
                 <p className="text-sm text-neutral-300 mb-1">{article.text}</p>
                 {article.penalty_ar && (
@@ -594,11 +598,11 @@ function ResultView({ result, onDownload, onReset, downloading }) {
         caseId={result.case_id}
         result={result}
         caseData={{
-          evidence_text: result.ocr ? result.ocr.per_file?.map(f => f.full_text).join(' ') : '',
+          evidence_text: result.evidence_text || '',
           entities: result.entities,
           classification: result.classification,
           articles: result.articles,
-          evidence_blocks: result.ocr?.evidence_blocks || result.ocr?.per_file || [],
+          evidence_blocks: result.evidence_blocks || result.ocr?.evidence_blocks || [],
           session_id: null, // Could be passed from chat context if available
         }}
       />

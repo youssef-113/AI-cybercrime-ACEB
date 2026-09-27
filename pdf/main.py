@@ -12,7 +12,7 @@ from .generate import generate_complaint_pdf
 
 router = APIRouter(prefix="/pdf")
 
-OUTPUTS_DIR = os.getenv("OUTPUTS_DIR", "/outputs")
+OUTPUTS_DIR = os.getenv("OUTPUTS_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "outputs"))
 
 
 class PDFRequest(BaseModel):

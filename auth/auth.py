@@ -14,10 +14,25 @@ from fastapi import HTTPException, status
 logger = logging.getLogger("auth")
 
 # ── Configuration ────────────────────────────────────────────────────────────
-JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "change-me-in-production-use-strong-key")
+_JWT_SECRET_DEFAULT = "change-me-in-production-use-strong-key"
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", _JWT_SECRET_DEFAULT)
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
+
+# Validate JWT key strength at import time
+_env = os.getenv("ENV", "development").lower()
+if JWT_SECRET_KEY == _JWT_SECRET_DEFAULT or len(JWT_SECRET_KEY) < 32:
+    if _env == "production":
+        raise RuntimeError(
+            "FATAL: JWT_SECRET_KEY is missing or insecure. "
+            "Generate a strong key with: python -c \"import secrets; print(secrets.token_hex(32))\""
+        )
+    else:
+        logger.warning(
+            "JWT_SECRET_KEY is using the insecure default. "
+            "Set a strong JWT_SECRET_KEY in your .env before deploying to production."
+        )
 
 # ── Password Validation ─────────────────────────────────────────────────────
 MIN_PASSWORD_LENGTH = 8
@@ -76,8 +91,8 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 # ── JWT Token Management ────────────────────────────────────────────────────
-def create_access_token(user_id: str, email: str) -> str:
-    """Create a JWT access token."""
+def create_access_token(user_id: str, email: str, token_version: int = 0) -> str:
+    """Create a JWT access token with token_version for revocation support."""
     now = datetime.now(timezone.utc)
     expires = now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     payload = {
@@ -87,6 +102,7 @@ def create_access_token(user_id: str, email: str) -> str:
         "iat": now,
         "exp": expires,
         "jti": str(uuid.uuid4()),
+        "ver": token_version,  # used for revocation
     }
     return jwt.encode(payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
 
@@ -181,6 +197,7 @@ class UserResponse(BaseModel):
     role: str = "user"  # 'user' | 'admin'
     last_login_at: Optional[str] = None
     created_at: str
+    token_version: int = 0  # incremented on logout to invalidate old tokens
 
 
 class ChangePasswordRequest(BaseModel):

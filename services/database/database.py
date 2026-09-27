@@ -95,6 +95,7 @@ def get_supabase():
 
     url = os.getenv("SUPABASE_URL", "")
     key = os.getenv("SUPABASE_SERVICE_KEY") or os.getenv("SUPABASE_KEY", "")
+    env = os.getenv("ENV", "development").lower()
 
     if url and key:
         try:
@@ -103,7 +104,26 @@ def get_supabase():
             logger.info("Supabase client initialized successfully")
             return _supabase_client
         except Exception as e:
-            logger.warning(f"Failed to initialize Supabase client: {e}. Falling back to in-memory store.")
+            if env == "production":
+                raise RuntimeError(
+                    f"FATAL: Cannot connect to Supabase in production: {e}. "
+                    "Check SUPABASE_URL and SUPABASE_SERVICE_KEY."
+                ) from e
+            logger.warning(
+                f"Failed to initialize Supabase: {e}. "
+                "Falling back to in-memory store (local dev only)."
+            )
+    elif env == "production":
+        raise RuntimeError(
+            "FATAL: SUPABASE_URL and SUPABASE_SERVICE_KEY must be set in production. "
+            "Copy .env.example to .env and fill in real values."
+        )
+    else:
+        logger.warning(
+            "SUPABASE_URL or SUPABASE_KEY not set. "
+            "Using in-memory store — ALL DATA WILL BE LOST ON RESTART. "
+            "This is only acceptable for local development."
+        )
 
     _supabase_client = DummySupabaseClient()
     return _supabase_client
@@ -179,7 +199,8 @@ async def login_user(req: LoginRequest) -> TokenResponse:
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     user_id = target_user["id"]
-    access_token = create_access_token(user_id, req.email)
+    token_version = target_user.get("token_version", 0)
+    access_token = create_access_token(user_id, req.email, token_version=token_version)
     refresh_token = create_refresh_token(user_id)
 
     user_resp = UserResponse(
@@ -224,14 +245,30 @@ async def refresh_access_token(req: RefreshRequest) -> TokenResponse:
 
 
 async def logout_user(user_id: str) -> None:
-    logger.info(f"User {user_id} logged out.")
+    """Revoke all active tokens by incrementing the user's token_version."""
+    db = get_supabase()
+    try:
+        # Fetch current version, default to 0
+        res = db.table("users").select("token_version").eq("id", user_id).execute()
+        current_version = 0
+        if res.data:
+            current_version = res.data[0].get("token_version") or 0
+        db.table("users").update({"token_version": current_version + 1}).eq("id", user_id).execute()
+        # Mirror in in-memory store if present
+        if user_id in _IN_MEMORY_DB["users"]:
+            _IN_MEMORY_DB["users"][user_id]["token_version"] = current_version + 1
+        logger.info(f"User {user_id} logged out — token_version incremented to {current_version + 1}.")
+    except Exception as e:
+        logger.warning(f"Could not revoke tokens for user {user_id}: {e}")
 
 
 async def get_user_by_id(user_id: str) -> Optional[UserResponse]:
     db = get_supabase()
     res = db.table("users").select("*").eq("id", user_id).execute()
-    data = res.data or [_IN_MEMORY_DB["users"].get(user_id)] if user_id in _IN_MEMORY_DB["users"] else []
-    data = [d for d in data if d]
+    data = res.data
+    if not data and user_id in _IN_MEMORY_DB["users"]:
+        data = [_IN_MEMORY_DB["users"][user_id]]
+    data = [d for d in (data or []) if d]
     if not data:
         return None
     u = data[0]
@@ -243,7 +280,21 @@ async def get_user_by_id(user_id: str) -> Optional[UserResponse]:
         is_verified=u.get("is_verified", False),
         role=u.get("role", "user"),
         created_at=u.get("created_at", datetime.now(timezone.utc).isoformat()),
+        token_version=u.get("token_version", 0),
     )
+
+
+async def get_user_token_version(user_id: str) -> int:
+    """Return the stored token_version for the given user (used for token revocation)."""
+    db = get_supabase()
+    try:
+        res = db.table("users").select("token_version").eq("id", user_id).execute()
+        if res.data:
+            return res.data[0].get("token_version") or 0
+    except Exception:
+        pass
+    mem = _IN_MEMORY_DB["users"].get(user_id, {})
+    return mem.get("token_version", 0)
 
 
 async def change_user_password(user_id: str, req: ChangePasswordRequest) -> None:

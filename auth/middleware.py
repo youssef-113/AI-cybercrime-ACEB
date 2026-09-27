@@ -4,7 +4,7 @@ import logging
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from .auth import decode_token
-from services.database.database import get_user_by_id
+from services.database.database import get_user_by_id, get_user_token_version
 from .auth import UserResponse
 
 logger = logging.getLogger("middleware")
@@ -78,6 +78,16 @@ async def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is deactivated"
+        )
+
+    # ── Token revocation check: compare JWT ver claim vs stored token_version ──
+    token_ver_in_jwt = payload.get("ver", 0)
+    stored_version = await get_user_token_version(user_id)
+    if token_ver_in_jwt < stored_version:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been revoked. Please login again.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
     return user

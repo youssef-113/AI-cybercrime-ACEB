@@ -40,19 +40,19 @@ from services.auth.middleware import get_current_user, get_current_user_id, get_
 from .resilience import retry_with_backoff, get_retry_config_for_service, ServiceCallError
 from .pipeline import check_service_health
 from services.common.llm_client import get_llm_status
-
 logger = logging.getLogger("api.gateway")
 
-case_progress_store = {}
 
+# ── Utility helpers ────────────────────────────────────────────────────────────
 
 def normalize_case_result(result: Any) -> Optional[Dict[str, Any]]:
     """Return a dict payload for case results stored as JSON strings or dicts."""
     if isinstance(result, str):
         try:
             parsed = json.loads(result)
-        except (json.JSONDecodeError, TypeError):
-            return None
+        except (json.JSONDecodeError, TypeError) as e:
+            logger.error(f"Failed to parse case result: {e}")
+            return {"_parse_error": str(e), "_raw": str(result)[:200]}
         return parsed if isinstance(parsed, dict) else None
     return result if isinstance(result, dict) else None
 
@@ -114,29 +114,88 @@ def audit_action(
     resource_id: str = "",
     metadata: Optional[dict] = None,
 ) -> None:
+    """Schedule an audit log entry without blocking the caller.
+
+    Uses get_running_loop when an event loop is running (normal FastAPI request
+    context). Falls back to asyncio.run when called from a background thread.
+    """
     if not action:
         return
+    coro = log_audit_event(
+        action=action,
+        user_id=user_id,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        metadata=metadata or {},
+    )
     try:
-        asyncio.create_task(log_audit_event(
-            action=action,
-            user_id=user_id,
-            resource_type=resource_type,
-            resource_id=resource_id,
-            metadata=metadata or {},
-        ))
+        loop = asyncio.get_running_loop()
+        loop.create_task(coro)
+    except RuntimeError:
+        # No running loop (e.g., background thread / Celery worker)
+        try:
+            asyncio.run(coro)
+        except Exception:
+            logger.warning("Audit log failed (no event loop)", exc_info=True)
     except Exception:
         logger.warning("Audit log failed", exc_info=True)
 
 
+
+# ── Case Progress Store: Redis-backed (multi-worker safe) ─────────────────────
+# Falls back to an in-process dict for local dev when Redis is unavailable.
+_PROGRESS_TTL = 3600   # seconds – clean up entries 1 h after completion
+_progress_fallback: Dict[str, Any] = {}  # only used when Redis is not available
+_redis_client = None
+
+
+def _get_redis():
+    """Return a synchronous Redis client, or None if Redis is not configured."""
+    global _redis_client
+    if _redis_client is not None:
+        return _redis_client
+    redis_url = os.getenv("REDIS_URL", "")
+    if not redis_url:
+        return None
+    try:
+        import redis as _redis
+        _redis_client = _redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=2)
+        _redis_client.ping()
+        logger.info("Redis connected for case progress store")
+        return _redis_client
+    except Exception as e:
+        logger.warning(f"Redis unavailable for progress store ({e}). Using in-process dict (single-worker only).")
+        return None
+
+
 def publish_case_progress(case_id: str, event_type: str, data: dict):
+    """Write a progress event for a case. Redis-backed; falls back to in-process dict."""
     now = datetime.utcnow().isoformat() + "Z"
-    progress = case_progress_store.setdefault(case_id, {
-        "case_id": case_id,
-        "status": "processing",
-        "progress": 0,
-        "stage": "started",
-        "updated_at": now,
-        "events": [],
+    r = _get_redis()
+
+    if r is not None:
+        # Redis path: store progress as JSON; append event to a list
+        key = f"case_progress:{case_id}"
+        try:
+            raw = r.get(key)
+            progress = json.loads(raw) if raw else {
+                "case_id": case_id, "status": "processing",
+                "progress": 0, "stage": "started", "updated_at": now, "events": [],
+            }
+            progress.update(data)
+            progress["status"] = data.get("status", progress["status"])
+            progress["stage"] = data.get("stage", progress["stage"])
+            progress["updated_at"] = now
+            progress["events"].append({"event": event_type, "timestamp": now, **data})
+            r.set(key, json.dumps(progress), ex=_PROGRESS_TTL)
+            return
+        except Exception as e:
+            logger.warning(f"Redis write failed for case {case_id}: {e}. Falling back to in-process dict.")
+
+    # In-process fallback
+    progress = _progress_fallback.setdefault(case_id, {
+        "case_id": case_id, "status": "processing",
+        "progress": 0, "stage": "started", "updated_at": now, "events": [],
     })
     progress.update(data)
     progress["status"] = data.get("status", progress["status"])
@@ -146,7 +205,16 @@ def publish_case_progress(case_id: str, event_type: str, data: dict):
 
 
 def get_case_progress(case_id: str) -> dict:
-    return case_progress_store.get(case_id, {})
+    """Retrieve progress for a case. Redis-backed; falls back to in-process dict."""
+    r = _get_redis()
+    if r is not None:
+        try:
+            raw = r.get(f"case_progress:{case_id}")
+            return json.loads(raw) if raw else {}
+        except Exception as e:
+            logger.warning(f"Redis read failed for case {case_id}: {e}")
+    return _progress_fallback.get(case_id, {})
+
 
 
 async def verify_access_token(access_token: Optional[str] = Query(None)):
@@ -450,10 +518,12 @@ async def change_password(
 
 
 @router.get("/auth/users")
-async def list_users(current_user: UserResponse = Depends(get_current_user)):
-    """List all users (admin feature - returns limited fields)."""
+async def list_users(current_admin: UserResponse = Depends(get_current_admin)):
+    """List all users — admin only. Returns safe subset of fields (no password_hash)."""
     db = get_supabase()
-    result = db.table("users").select("id, email, full_name, is_active, is_verified, created_at").execute()
+    result = db.table("users").select(
+        "id, email, full_name, role, is_active, is_verified, created_at, last_login_at"
+    ).order("created_at", desc=True).execute()
     return {"users": result.data or []}
 
 

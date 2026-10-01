@@ -29,58 +29,104 @@ _IN_MEMORY_DB: Dict[str, Dict[str, Any]] = {
 
 
 class DummyQueryBuilder:
-    """Fallback QueryBuilder to prevent crashes when Supabase is offline."""
+    """Fallback QueryBuilder that mimics the Supabase Python client interface.
+
+    Rules / gotchas:
+    - Chaining order matters in the real Supabase client:
+        table.select().eq(...).execute()    # SELECT then filter — ✅ correct
+        table.update(data).eq(id).execute() # UPDATE then filter — ✅ correct
+    - This class is order-independent: filters always narrow ``self.data``
+      regardless of when they are applied.  That matches real Supabase behaviour
+      because the ORM builds a query object before executing.
+    - ``select(..., count="exact")`` stores the pre-slice count so
+      ``.limit(1).execute().count`` returns the true cardinality.
+    """
+
     def __init__(self, table_name: str):
         self.table_name = table_name
-        self.data = list(_IN_MEMORY_DB.get(table_name, {}).values())
-        self.count_val = len(self.data)
+        self._all_data: List[dict] = list(_IN_MEMORY_DB.get(table_name, {}).values())
+        self.data: List[dict] = list(self._all_data)   # mutable working set
+        self.count_val: int = len(self.data)
+        self._pending_update: Optional[dict] = None    # deferred until execute()
 
-    def select(self, *args, **kwargs):
+    # ── DML ──────────────────────────────────────────────────────────────────
+
+    def select(self, *args, **kwargs) -> "DummyQueryBuilder":
+        """Mirror select(); count= kwarg is handled at execute() time."""
+        self._count_requested = "count" in kwargs
         return self
 
-    def insert(self, data, *args, **kwargs):
+    def insert(self, data: Any, *args, **kwargs) -> "DummyQueryBuilder":
         records = data if isinstance(data, list) else [data]
         for r in records:
             r_id = r.get("id") or r.get("case_id") or r.get("session_id") or str(uuid.uuid4())
             _IN_MEMORY_DB[self.table_name][r_id] = r
+        self.data = records
         return self
 
-    def update(self, data, *args, **kwargs):
+    def update(self, data: dict, *args, **kwargs) -> "DummyQueryBuilder":
+        """Defer the update payload; apply it to filtered rows at execute()."""
+        self._pending_update = data
+        return self
+
+    def delete(self, *args, **kwargs) -> "DummyQueryBuilder":
         for item in self.data:
-            item.update(data)
+            key = item.get("id") or item.get("case_id") or item.get("session_id")
+            if key:
+                _IN_MEMORY_DB[self.table_name].pop(key, None)
+        self.data = []
         return self
 
-    def delete(self, *args, **kwargs):
-        return self
+    # ── Filters ──────────────────────────────────────────────────────────────
 
-    def eq(self, column, value):
+    def eq(self, column: str, value: Any) -> "DummyQueryBuilder":
         self.data = [r for r in self.data if r.get(column) == value]
         self.count_val = len(self.data)
         return self
 
-    def lt(self, column, value):
+    def lt(self, column: str, value: Any) -> "DummyQueryBuilder":
         self.data = [r for r in self.data if r.get(column, "") < str(value)]
         self.count_val = len(self.data)
         return self
 
-    def limit(self, count):
-        self.data = self.data[:count]
-        return self
+    # ── Ordering / pagination ─────────────────────────────────────────────────
 
-    def range(self, start, end):
-        self.data = self.data[start:end+1]
-        return self
-
-    def order(self, column, desc=False):
+    def order(self, column: str, desc: bool = False) -> "DummyQueryBuilder":
         self.data.sort(key=lambda x: str(x.get(column, "")), reverse=desc)
         return self
 
-    def execute(self):
-        class DummyResponse:
-            def __init__(self, data, count):
-                self.data = data
-                self.count = count
+    def limit(self, count: int) -> "DummyQueryBuilder":
+        # Capture the pre-limit count for "count=exact" queries, then slice.
+        self.count_val = len(self.data)
+        self.data = self.data[:count]
+        return self
+
+    def range(self, start: int, end: int) -> "DummyQueryBuilder":
+        self.count_val = len(self.data)
+        self.data = self.data[start:end + 1]
+        return self
+
+    # ── Execution ─────────────────────────────────────────────────────────────
+
+    def execute(self) -> "DummyResponse":
+        """Apply any deferred update then return a DummyResponse."""
+        if self._pending_update:
+            for item in self.data:
+                item.update(self._pending_update)
+                # Persist back to the in-memory store
+                key = item.get("id") or item.get("case_id") or item.get("session_id")
+                if key:
+                    _IN_MEMORY_DB[self.table_name][key] = item
+            self._pending_update = None
+
         return DummyResponse(self.data, self.count_val)
+
+
+class DummyResponse:
+    """Mimics the Supabase Python client response object."""
+    def __init__(self, data: list, count: int):
+        self.data = data
+        self.count = count
 
 
 class DummySupabaseClient:

@@ -298,11 +298,19 @@ async def get_user_token_version(user_id: str) -> int:
 
 
 async def change_user_password(user_id: str, req: ChangePasswordRequest) -> None:
-    user = await get_user_by_id(user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    new_hash = hash_password(req.new_password)
+    """Change user password. Verifies current_password before updating."""
     db = get_supabase()
+    # Fetch the stored hash to verify old password
+    res = db.table("users").select("password_hash").eq("id", user_id).execute()
+    if not res.data and user_id not in _IN_MEMORY_DB["users"]:
+        raise HTTPException(status_code=404, detail="User not found")
+    stored_hash = (
+        res.data[0]["password_hash"] if res.data
+        else _IN_MEMORY_DB["users"][user_id].get("password_hash", "")
+    )
+    if not verify_password(req.current_password, stored_hash):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    new_hash = hash_password(req.new_password)
     db.table("users").update({"password_hash": new_hash}).eq("id", user_id).execute()
     if user_id in _IN_MEMORY_DB["users"]:
         _IN_MEMORY_DB["users"][user_id]["password_hash"] = new_hash

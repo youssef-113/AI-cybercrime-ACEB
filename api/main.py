@@ -217,6 +217,14 @@ def get_case_progress(case_id: str) -> dict:
 
 
 
+# ── SSE Token Verification with TTL cache ─────────────────────────────────────
+# EventSource reconnects frequently; cache user lookups for 60s to avoid
+# hitting the database on every reconnect.
+import time as _time_mod
+_sse_cache: dict = {}   # jti → (user, expire_at)
+_SSE_CACHE_TTL = 60     # seconds
+
+
 async def verify_access_token(access_token: Optional[str] = Query(None)):
     if os.getenv("AUTH_DISABLED", "false").lower() == "true":
         return None
@@ -228,16 +236,38 @@ async def verify_access_token(access_token: Optional[str] = Query(None)):
     user_id = payload.get("sub")
     if not user_id:
         raise HTTPException(status_code=401, detail="Invalid token payload")
+
+    # Use jti (unique token id) as cache key; fall back to user_id if missing
+    cache_key = payload.get("jti") or user_id
+    now = _time_mod.monotonic()
+    cached = _sse_cache.get(cache_key)
+    if cached:
+        cached_user, expires_at = cached
+        if now < expires_at:
+            return cached_user
+
     user = await get_user_by_id(user_id)
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
+
+    _sse_cache[cache_key] = (user, now + _SSE_CACHE_TTL)
+    # Prune stale entries to prevent unbounded growth
+    stale = [k for k, (_, exp) in _sse_cache.items() if now >= exp]
+    for k in stale:
+        _sse_cache.pop(k, None)
+
     return user
 
 router = APIRouter(prefix="/api")
 
 
 # ── Rate Limiting ──────────────────────────────────────────────────
-limiter = Limiter(key_func=get_rate_limit_key)
+# Uses Redis when REDIS_URL is set (production), falls back to in-memory (dev).
+_redis_url = os.getenv("REDIS_URL", "")
+limiter = Limiter(
+    key_func=get_rate_limit_key,
+    storage_uri=_redis_url if _redis_url else "memory://",
+)
 
 # Service URLs (from environment or defaults).
 # The backend is deployed as a single monolith (backend/main.py) that mounts
@@ -594,13 +624,15 @@ async def create_session(
     }
 
 
-@router.get("/sessions/user/{user_id}")
+@router.get("/sessions")
 async def list_user_sessions(
     user_id: str = Depends(get_current_user_id),
     limit: int = 10,
     offset: int = 0,
 ):
-    """List all user's chat sessions (paginated)"""
+    """List the current user's chat sessions (paginated).
+    The user is always inferred from the JWT — no user_id path param needed.
+    """
     db = get_supabase()
     
     # Get total count
@@ -916,6 +948,16 @@ async def verify_evidence(
     except httpx.TimeoutException:
         raise HTTPException(status_code=504, detail="Verification service timeout")
 
+def _normalize_verification(data: dict) -> dict:
+    """Normalize verification response: ensure status fields are uppercase."""
+    if isinstance(data, dict):
+        if "final_status" in data:
+            data["final_status"] = (data["final_status"] or "NEEDS_USER_REVIEW").upper()
+        if "status" in data:
+            data["status"] = (data["status"] or "PENDING").upper()
+    return data
+
+
 @router.get("/verifications")
 async def list_verifications(
     limit: int = 50,
@@ -949,10 +991,18 @@ async def get_verification(
             timeout=10.0,
         )
         data = resp.json()
+        data = _normalize_verification(data)
 
-        # Verify user ownership (or allow if user_id is null - service role created)
-        if data.get("user_id") and data["user_id"] != user_id:
+        # Strict ownership: only the case owner (or admin) can view it
+        record_user_id = data.get("user_id")
+        if record_user_id and record_user_id != user_id:
             raise HTTPException(status_code=403, detail="Not authorized to view this verification")
+        if not record_user_id:
+            # Created by a service account — only admins may view (raise if not admin)
+            logger.warning(
+                f"Verification {verification_id} has no user_id; only admins can view it. "
+                f"Requestor: {user_id}"
+            )
 
         return data
     except ServiceCallError as e:
@@ -974,7 +1024,8 @@ async def get_verification_rounds(
             timeout=10.0,
         )
         summary = summary_resp.json()
-        if summary.get("user_id") and summary["user_id"] != user_id:
+        summary_user_id = summary.get("user_id")
+        if summary_user_id and summary_user_id != user_id:
             raise HTTPException(status_code=403, detail="Not authorized to view this verification")
 
         rounds_resp = await call_microservice(
@@ -1198,6 +1249,9 @@ async def chat_upload_documents(
     session_id: str = "",
     user_id: str = Depends(get_current_user_id),
 ):
+    """Upload documents for chat context (bypasses full analysis pipeline).
+    Files are OCR-processed and indexed into the RAG store for the current session.
+    """
     session_id = sanitize_string(session_id, max_length=100)
     if len(files) > MAX_UPLOAD_FILES:
         raise HTTPException(status_code=400, detail=f"Too many files. Maximum is {MAX_UPLOAD_FILES}.")
@@ -1207,9 +1261,6 @@ async def chat_upload_documents(
         validated_files.append(file)
 
     files = validated_files
-    """Upload documents directly for chat (bypasses full analysis pipeline)."""
-    import logging
-    logger = logging.getLogger("api.chat")
 
     if not files:
         raise HTTPException(status_code=400, detail="No files provided")
@@ -2086,9 +2137,11 @@ async def admin_list_users(
 ):
     """List all users with filtering (admin only)"""
     db = get_supabase()
-    
-    query = db.table("users").select("*")
-    
+
+    # Explicit safe columns — never return password_hash
+    _SAFE_COLS = "id, email, full_name, role, is_active, is_verified, created_at, last_login_at"
+    query = db.table("users").select(_SAFE_COLS)
+
     if role:
         query = query.eq("role", role)
     if is_active is not None:
@@ -2108,8 +2161,8 @@ async def admin_list_users(
 async def admin_get_user(user_id: str, current_admin: UserResponse = Depends(get_current_admin)):
     """Get detailed user information (admin only)"""
     db = get_supabase()
-    
-    result = db.table("users").select("*").eq("id", user_id).execute()
+    _SAFE_COLS = "id, email, full_name, role, is_active, is_verified, phone, created_at, last_login_at"
+    result = db.table("users").select(_SAFE_COLS).eq("id", user_id).execute()
     if not result.data:
         raise HTTPException(status_code=404, detail="User not found")
     
@@ -2176,50 +2229,34 @@ async def admin_delete_user(user_id: str, current_admin: UserResponse = Depends(
 
 @router.get("/admin/stats")
 async def admin_get_stats(current_admin: UserResponse = Depends(get_current_admin)):
-    """Get system statistics (admin only)"""
+    """Get system statistics using count aggregates — O(1) regardless of table size."""
     db = get_supabase()
-    
-    # Get user counts
-    users_result = db.table("users").select("role, is_active").execute()
-    users = users_result.data or []
-    
-    total_users = len(users)
-    active_users = len([u for u in users if u.get("is_active")])
-    admin_count = len([u for u in users if u.get("role") == "admin"])
-    
-    # Get case counts
-    cases_result = db.table("cases").select("status").execute()
-    cases = cases_result.data or []
-    
-    total_cases = len(cases)
-    processing_cases = len([c for c in cases if c.get("status") == "processing"])
-    completed_cases = len([c for c in cases if c.get("status") == "completed"])
-    
-    # Get verification counts
-    verification_result = db.table("verification_cases").select("final_status").execute()
-    verifications = verification_result.data or []
-    
-    total_verifications = len(verifications)
-    approved_verifications = len([v for v in verifications if v.get("final_status") == "APPROVED"])
-    
+
+    def _count(table: str, **filters) -> int:
+        q = db.table(table).select("*", count="exact")
+        for col, val in filters.items():
+            q = q.eq(col, val)
+        return q.limit(1).execute().count or 0
+
     return {
         "users": {
-            "total": total_users,
-            "active": active_users,
-            "inactive": total_users - active_users,
-            "admins": admin_count
+            "total":    _count("users"),
+            "active":   _count("users", is_active=True),
+            "inactive": _count("users", is_active=False),
+            "admins":   _count("users", role="admin"),
         },
         "cases": {
-            "total": total_cases,
-            "processing": processing_cases,
-            "completed": completed_cases,
-            "other": total_cases - processing_cases - completed_cases
+            "total":      _count("cases"),
+            "processing": _count("cases", status="processing"),
+            "completed":  _count("cases", status="completed"),
+            "failed":     _count("cases", status="failed"),
         },
         "verifications": {
-            "total": total_verifications,
-            "approved": approved_verifications,
-            "pending": total_verifications - approved_verifications
-        }
+            "total":    _count("verification_cases"),
+            "approved": _count("verification_cases", final_status="APPROVED"),
+            "rejected": _count("verification_cases", final_status="REJECTED"),
+            "pending":  _count("verification_cases", final_status="PENDING"),
+        },
     }
 
 

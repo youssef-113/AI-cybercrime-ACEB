@@ -73,18 +73,27 @@ client.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config
+    const status = error.response?.status
 
-    if (error.response?.status === 429) {
-      console.warn('Rate limit exceeded. Please wait before retrying.')
+    if (status === 429) {
+      console.warn('[API] Rate limit exceeded. Please wait before retrying.')
     }
-    if (error.response?.status === 413) {
-      console.warn('File too large. Maximum 10MB per file.')
+    if (status === 413) {
+      console.warn('[API] File too large. Maximum 10MB per file.')
     }
 
-    // Auto-refresh on 401 (unless already retrying, refresh endpoint, or demo mode)
+    // 403 Forbidden: user IS authenticated but lacks permission.
+    // Do NOT trigger token refresh or redirect to login.
+    if (status === 403) {
+      console.warn('[API] Access denied:', originalRequest.url)
+      // Propagate the error so calling code can show an "Access Denied" message
+      return Promise.reject(error)
+    }
+
+    // 401 Unauthenticated: attempt a token refresh once.
     const isDemo = localStorage.getItem('cybercrime_demo_mode') === 'true'
     if (
-      error.response?.status === 401 &&
+      status === 401 &&
       !originalRequest._retry &&
       !originalRequest.url?.includes('/auth/') &&
       !isDemo
@@ -100,7 +109,7 @@ client.interceptors.response.use(
           originalRequest.headers.Authorization = `Bearer ${access_token}`
           return client(originalRequest)
         } catch {
-          // Refresh failed, redirect to login
+          // Refresh failed — clear session and redirect to login
           localStorage.removeItem('cybercrime_access_token')
           localStorage.removeItem('cybercrime_refresh_token')
           localStorage.removeItem('cybercrime_user')

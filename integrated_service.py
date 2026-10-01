@@ -24,7 +24,28 @@ import uvicorn
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("integrated")
 
-app = FastAPI(title="Integrated OCR + RAG + Verification Service", version="2.1.0")
+# ─────────────────────────────────────────────────────────────────────────────
+# DEPRECATION NOTICE
+# integrated_service.py (port 8002) is a legacy standalone service.
+# All routes are now available in the main API gateway (api/main.py, port 8000)
+# which enforces authentication, audit logging, and security headers.
+#
+# In production:
+#   - Set INTEGRATED_SERVICE_DISABLED=true to refuse all requests
+#   - OR restrict this port to localhost/internal network only (recommended)
+# ─────────────────────────────────────────────────────────────────────────────
+_DISABLED = os.getenv("INTEGRATED_SERVICE_DISABLED", "false").lower() == "true"
+_INTERNAL_ONLY = os.getenv("INTEGRATED_SERVICE_INTERNAL_ONLY", "false").lower() == "true"
+_ALLOWED_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+app = FastAPI(
+    title="[DEPRECATED] Integrated OCR + RAG + Verification Service",
+    version="2.1.0",
+    description=(
+        "⚠️ DEPRECATED: This service is unauthenticated. "
+        "Use the main API gateway on port 8000 instead."
+    ),
+)
 
 _raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000")
 _ALLOWED_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip()]
@@ -37,6 +58,32 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "X-Session-ID", "X-Tenant-ID", "Accept"],
 )
 
+
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request as StarletteRequest
+from starlette.responses import JSONResponse as StarletteJSON
+
+
+class IntegratedServiceGuard(BaseHTTPMiddleware):
+    """Block requests if service is disabled or restricted to internal-only."""
+    async def dispatch(self, request: StarletteRequest, call_next):
+        if _DISABLED:
+            return StarletteJSON(
+                {"detail": "This service is disabled. Use the API gateway on port 8000."},
+                status_code=503,
+            )
+        if _INTERNAL_ONLY:
+            client_host = request.client.host if request.client else ""
+            if client_host not in _ALLOWED_HOSTS:
+                logger.warning(f"Blocked external request to deprecated service from {client_host}")
+                return StarletteJSON(
+                    {"detail": "This service is restricted to internal use only."},
+                    status_code=403,
+                )
+        return await call_next(request)
+
+
+app.add_middleware(IntegratedServiceGuard)
 
 @app.get("/")
 async def root():
@@ -263,7 +310,7 @@ def _generate_pdf_report(case_id: str, filename: str, ocr_results: OCRResult,
     from pdf.generate import generate_complaint_pdf
     import os
 
-    outputs_dir = os.getenv("OUTPUTS_DIR", "/mnt/F/projects/ocr/outputs")
+    outputs_dir = os.getenv("OUTPUTS_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs"))
     os.makedirs(outputs_dir, exist_ok=True)
 
     # Prepare timeline data for PDF
@@ -474,7 +521,7 @@ async def query_only(request: IntegratedRequest):
 @app.get("/reports")
 async def list_reports():
     import os
-    outputs_dir = os.getenv("OUTPUTS_DIR", "/mnt/F/projects/ocr/outputs")
+    outputs_dir = os.getenv("OUTPUTS_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs"))
     if not os.path.exists(outputs_dir):
         return {"reports": []}
 
@@ -497,7 +544,7 @@ async def list_reports():
 @app.get("/reports/{case_id}/pdf")
 async def export_report_pdf(case_id: str):
     import os
-    outputs_dir = os.getenv("OUTPUTS_DIR", "/mnt/F/projects/ocr/outputs")
+    outputs_dir = os.getenv("OUTPUTS_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs"))
     pdf_filename = f"{case_id}_report.pdf"
     pdf_path = os.path.join(outputs_dir, pdf_filename)
 
@@ -510,7 +557,7 @@ async def export_report_pdf(case_id: str):
 @app.get("/reports/{case_id}/download")
 async def download_report(case_id: str):
     import os
-    outputs_dir = os.getenv("OUTPUTS_DIR", "/mnt/F/projects/ocr/outputs")
+    outputs_dir = os.getenv("OUTPUTS_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs"))
     pdf_filename = f"{case_id}_report.pdf"
     pdf_path = os.path.join(outputs_dir, pdf_filename)
 

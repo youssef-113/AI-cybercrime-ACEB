@@ -465,14 +465,39 @@ export function useOcrJob() {
 
   const retry = useCallback(async () => {
     if (!jobId) return
+    _stopPoll()                      // ← stop any existing poll before starting fresh
+    setLoading(true)
+    setError(null)
+    setResult(null)
+    setStatus('PENDING')
     try {
       const data = await endpoints.retryOcrJob(jobId)
-      setJobId(data.job_id)
-      setStatus('PENDING')
-      setError(null)
-      setResult(null)
+      const newJobId = data.job_id
+      setJobId(newJobId)
+      // Restart polling with the new job id
+      pollRef.current = setInterval(async () => {
+        try {
+          const statusData = await endpoints.getOcrJobStatus(newJobId)
+          setStatus(statusData.status)
+          if (statusData.status === 'SUCCESS') {
+            _stopPoll()
+            const resultData = await endpoints.getOcrJobResult(newJobId)
+            setResult(resultData.result)
+            setLoading(false)
+          } else if (statusData.status === 'FAILURE') {
+            _stopPoll()
+            setError(statusData.message || 'OCR job failed')
+            setLoading(false)
+          }
+        } catch (pollErr) {
+          _stopPoll()
+          setError(pollErr.message || 'Polling failed')
+          setLoading(false)
+        }
+      }, 2000)
     } catch (err) {
       setError(err.response?.data?.detail || err.message || 'Retry failed')
+      setLoading(false)
     }
   }, [jobId])
 

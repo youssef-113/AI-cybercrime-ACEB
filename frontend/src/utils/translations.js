@@ -546,5 +546,12 @@ export function getTranslation(language, key) {
   for (const k of keys) {
     value = value?.[k]
   }
-  return value || key
+  if (value === undefined || value === null) {
+    // Warn in development so missing keys are visible during development
+    if (typeof import.meta !== 'undefined' && import.meta.env?.DEV) {
+      console.warn(`[i18n] Missing translation key: "${key}" (lang: ${language})`)
+    }
+    return key  // fall back to the key string
+  }
+  return value
 }

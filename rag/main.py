@@ -1,7 +1,7 @@
 """RAG Service - Production Legal Retrieval Pipeline
 
 Architecture: Separate ingestion and query pipelines, each scaling independently.
-
+ p
 Query path:
 API Gateway -> Semantic Cache -> Query Rewriter -> Hybrid Retriever -> Cross-Encoder Reranker -> Response
 
@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from .config import config
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("rag.main")
+logger = logging.getLogger(__file__)
 
 router = APIRouter(prefix="/rag")
 

@@ -1,146 +1,141 @@
-"""Citation Validation - Verify articles exist in ChromaDB with matching crime_type"""
+"""
+Citation Validation
+
+Verify that retrieved legal articles exist in ChromaDB
+and match the expected law and crime type.
+
+This validates database existence and metadata consistency.
+It does NOT verify legal correctness or whether an article
+supports a generated answer.
+"""
+
 import logging
-from typing import List, Dict, Any
+import re
+import unicodedata
+
+from typing import List, Dict, Any, Optional
 
 from .config import config
+
 
 logger = logging.getLogger("rag.citations")
 
 
-# Reuse the cached client from retriever to avoid new connections per validation
+# ============================================================
+# 1. CHROMADB CLIENT
+# ============================================================
+
 def _get_chroma_client():
+    """
+    Reuse the cached ChromaDB client from retriever.py.
+    """
     from .retriever import _get_chroma
+
     return _get_chroma()
 
 
-def validate_citations(
-    articles: List[Dict[str, Any]],
-    crime_type: str,
-    tenant_id: str = "default"
-) -> Dict[str, Any]:
-    """Validate that cited articles exist in ChromaDB with matching crime_type.
+# ============================================================
+# 2. COLLECTION RESOLUTION
+# ============================================================
 
-    Args:
-        articles: List of article dicts with article_number and law
-        crime_type: Expected crime type to validate against
-        tenant_id: Multi-tenant namespace
-
-    Returns:
-        {
-            "valid": [...],           # Articles found in ChromaDB
-            "invalid": [...],         # Articles not found or mismatched
-            "status": "PASSED|FAILED",
-            "validation_details": {
-                "total_checked": int,
-                "found": int,
-                "missing": int,
-                "crime_type_mismatch": int
-            }
-        }
+def _get_collection_name(tenant_id: str) -> str:
     """
-    if not articles:
-        return {
-            "valid": [],
-            "invalid": [],
-            "status": "FAILED",
-            "validation_details": {
-                "total_checked": 0,
-                "found": 0,
-                "missing": 0,
-                "crime_type_mismatch": 0
-            }
-        }
+    Resolve the collection name using the same convention
+    as hybrid_retrieve().
+    """
 
-    valid = []
-    invalid = []
-    found_count = 0
-    missing_count = 0
-    mismatch_count = 0
+    collection_name = config.chroma.collection_name
 
-    try:
-        client = _get_chroma_client()
+    if config.multi_tenant.enabled and tenant_id != "default":
+        collection_name = (
+            f"{config.multi_tenant.namespace_prefix}{tenant_id}"
+        )
 
-        # Determine collection name (handle multi-tenant)
-        collection_name = config.chroma.collection_name
-        if config.multi_tenant.enabled and tenant_id != "default":
-            collection_name = f"{config.multi_tenant.namespace_prefix}{tenant_id}"
+    return collection_name
 
-        collection = client.get_or_create_collection(name=collection_name)
 
-        for article in articles:
-            article_number = article.get("article_number")
-            law = article.get("law", "Unknown")
+# ============================================================
+# 3. TEXT NORMALIZATION
+# ============================================================
 
-            if not article_number:
-                invalid.append({
-                    "article": article,
-                    "reason": "Missing article_number"
-                })
-                missing_count += 1
-                continue
+def _normalize_text(value: Any) -> str:
+    """
+    Normalize Arabic/English metadata values for comparison.
 
-            # Query ChromaDB for article_id match
-            try:
-                result = collection.get(
-                    where={"article_number": str(article_number)},
-                    include=["metadatas"]
-                )
+    Examples:
+        "الإبتزاز الإلكتروني" -> "الابتزاز الالكتروني"
+        "  Cyber   Crime "    -> "cyber crime"
+    """
 
-                documents = result.get("documents") or []
-                metadatas = result.get("metadatas") or []
+    if value is None:
+        return ""
 
-                if not documents or not metadatas:
-                    invalid.append({
-                        "article": article,
-                        "reason": f"Article {article_number} not found in ChromaDB"
-                    })
-                    missing_count += 1
-                    continue
+    text = str(value).strip().lower()
 
-                found_count += 1
+    # Normalize Unicode representation
+    text = unicodedata.normalize("NFKC", text)
 
-                # Check crime_type match in metadata
-                article_crime_type = None
-                for meta in metadatas:
-                    if meta and isinstance(meta, dict):
-                        article_crime_type = meta.get("crime_type") or meta.get("category")
-                        break
+    # Remove Arabic diacritics and tatweel
+    text = re.sub(r"[\u064B-\u065F\u0670\u0640]", "", text)
 
-                # Validate crime_type if available
-                if crime_type and article_crime_type:
-                    if article_crime_type.lower() != crime_type.lower():
-                        invalid.append({
-                            "article": article,
-                            "reason": f"Crime type mismatch: expected {crime_type}, found {article_crime_type}"
-                        })
-                        mismatch_count += 1
-                        continue
+    # Normalize Arabic letters
+    translation_table = str.maketrans({
+        "أ": "ا",
+        "إ": "ا",
+        "آ": "ا",
+        "ٱ": "ا",
+        "ى": "ي",
+        "ة": "ه",
+    })
 
-                valid.append(article)
+    text = text.translate(translation_table)
 
-            except Exception as e:
-                logger.warning(f"Error validating article {article_number}: {e}")
-                invalid.append({
-                    "article": article,
-                    "reason": f"Validation error: {str(e)}"
-                })
-                missing_count += 1
+    # Normalize whitespace
+    text = " ".join(text.split())
 
-    except Exception as e:
-        logger.error(f"ChromaDB connection failed during citation validation: {e}")
-        return {
-            "valid": [],
-            "invalid": [{"article": a, "reason": f"ChromaDB error: {str(e)}"} for a in articles],
-            "status": "FAILED",
-            "validation_details": {
-                "total_checked": len(articles),
-                "found": 0,
-                "missing": len(articles),
-                "crime_type_mismatch": 0
-            }
-        }
+    return text
 
-    status = "PASSED" if len(valid) == len(articles) else "FAILED"
+
+def _values_match(
+    expected: Any,
+    actual: Any
+) -> bool:
+    """
+    Compare two metadata values after normalization.
+    """
+
+    expected_normalized = _normalize_text(expected)
+    actual_normalized = _normalize_text(actual)
+
+    return (
+        bool(expected_normalized)
+        and bool(actual_normalized)
+        and expected_normalized == actual_normalized
+    )
+
+
+# ============================================================
+# 4. VALIDATION RESPONSE
+# ============================================================
+
+def _build_response(
+    articles: List[Dict[str, Any]],
+    valid: List[Dict[str, Any]],
+    invalid: List[Dict[str, Any]],
+    found_count: int,
+    missing_count: int,
+    mismatch_count: int,
+    error_count: int = 0,
+) -> Dict[str, Any]:
+    """
+    Build a consistent validation response.
+    """
+
+    status = (
+        "PASSED"
+        if articles and len(valid) == len(articles)
+        else "FAILED"
+    )
 
     return {
         "valid": valid,
@@ -150,6 +145,367 @@ def validate_citations(
             "total_checked": len(articles),
             "found": found_count,
             "missing": missing_count,
-            "crime_type_mismatch": mismatch_count
-        }
+            "crime_type_mismatch": mismatch_count,
+            "validation_errors": error_count,
+        },
     }
+
+
+# ============================================================
+# 5. MAIN CITATION VALIDATION
+# ============================================================
+
+def validate_citations(
+    articles: List[Dict[str, Any]],
+    crime_type: str,
+    tenant_id: str = "default",
+) -> Dict[str, Any]:
+    """
+    Validate retrieved legal articles against ChromaDB.
+
+    Validation rules:
+        1. Article number must be present.
+        2. Article number must exist in ChromaDB.
+        3. Law must match when provided.
+        4. Crime type must match when requested.
+        5. All matching chunks are examined.
+        6. A matching chunk must satisfy all required conditions.
+
+    Args:
+        articles:
+            Retrieved articles containing:
+                - article_number
+                - law
+                - text (optional)
+
+        crime_type:
+            Expected crime category.
+            Empty string disables crime-type validation.
+
+        tenant_id:
+            Tenant namespace.
+
+    Returns:
+        {
+            "valid": [...],
+            "invalid": [...],
+            "status": "PASSED" | "FAILED",
+            "validation_details": {...}
+        }
+    """
+
+    valid = []
+    invalid = []
+
+    found_count = 0
+    missing_count = 0
+    mismatch_count = 0
+    error_count = 0
+
+    # --------------------------------------------------------
+    # STEP 1: EMPTY INPUT
+    # --------------------------------------------------------
+
+    if not articles:
+        logger.warning(
+            "Citation validation skipped: no articles provided"
+        )
+
+        return _build_response(
+            articles=articles,
+            valid=valid,
+            invalid=invalid,
+            found_count=0,
+            missing_count=0,
+            mismatch_count=0,
+        )
+
+    # --------------------------------------------------------
+    # STEP 2: CONNECT TO CHROMADB
+    # --------------------------------------------------------
+
+    try:
+        client = _get_chroma_client()
+
+        collection_name = _get_collection_name(tenant_id)
+
+        # Do not create a collection during validation.
+        collection = client.get_collection(
+            name=collection_name
+        )
+
+    except Exception as exc:
+
+        logger.exception(
+            "Failed to access ChromaDB collection during "
+            "citation validation"
+        )
+
+        return _build_response(
+            articles=articles,
+            valid=[],
+            invalid=[
+                {
+                    "article": article,
+                    "reason": (
+                        f"ChromaDB connection/collection error: {exc}"
+                    ),
+                }
+                for article in articles
+            ],
+            found_count=0,
+            missing_count=0,
+            mismatch_count=0,
+            error_count=len(articles),
+        )
+
+    # --------------------------------------------------------
+    # STEP 3: VALIDATE EACH ARTICLE
+    # --------------------------------------------------------
+
+    for article in articles:
+
+        article_number = article.get("article_number")
+        expected_law = article.get("law", "")
+
+        # ----------------------------------------------------
+        # STEP 3.1: CHECK ARTICLE NUMBER
+        # ----------------------------------------------------
+
+        if article_number is None or not str(article_number).strip():
+
+            invalid.append({
+                "article": article,
+                "reason": "Missing article_number",
+            })
+
+            missing_count += 1
+
+            logger.warning(
+                "Citation validation failed: missing article_number"
+            )
+
+            continue
+
+        article_number = str(article_number).strip()
+
+        # ----------------------------------------------------
+        # STEP 3.2: QUERY CHROMADB
+        # ----------------------------------------------------
+
+        try:
+
+            result = collection.get(
+                where={
+                    "article_number": article_number
+                },
+                include=["metadatas"],
+            )
+
+            # ChromaDB returns IDs even when not included explicitly.
+            ids = result.get("ids") or []
+            metadatas = result.get("metadatas") or []
+
+            # ------------------------------------------------
+            # STEP 3.3: CHECK ARTICLE EXISTENCE
+            # ------------------------------------------------
+
+            if not ids:
+
+                invalid.append({
+                    "article": article,
+                    "reason": (
+                        f"Article {article_number} "
+                        "not found in ChromaDB"
+                    ),
+                })
+
+                missing_count += 1
+
+                logger.warning(
+                    "Article %s not found in ChromaDB",
+                    article_number,
+                )
+
+                continue
+
+            # Article number exists.
+            found_count += 1
+
+            # ------------------------------------------------
+            # STEP 3.4: CHECK ALL MATCHING CHUNKS
+            # ------------------------------------------------
+
+            law_matched = False
+            crime_type_matched = False
+            fully_matched = False
+
+            observed_laws = set()
+            observed_crime_types = set()
+
+            for metadata in metadatas:
+
+                if not isinstance(metadata, dict):
+                    continue
+
+                stored_law = metadata.get("law", "")
+
+                stored_crime_type = (
+                    metadata.get("crime_type")
+                    or metadata.get("category")
+                    or ""
+                )
+
+                if stored_law:
+                    observed_laws.add(str(stored_law))
+
+                if stored_crime_type:
+                    observed_crime_types.add(
+                        str(stored_crime_type)
+                    )
+
+                # --------------------------------------------
+                # LAW VALIDATION
+                # --------------------------------------------
+
+                if expected_law:
+                    current_law_match = _values_match(
+                        expected_law,
+                        stored_law,
+                    )
+                else:
+                    # No expected law supplied.
+                    current_law_match = True
+
+                # --------------------------------------------
+                # CRIME TYPE VALIDATION
+                # --------------------------------------------
+
+                if crime_type:
+                    current_crime_match = _values_match(
+                        crime_type,
+                        stored_crime_type,
+                    )
+                else:
+                    # Crime type validation not requested.
+                    current_crime_match = True
+
+                if current_law_match:
+                    law_matched = True
+
+                if current_crime_match:
+                    crime_type_matched = True
+
+                # Both conditions must match on the SAME chunk.
+                if current_law_match and current_crime_match:
+
+                    fully_matched = True
+                    break
+
+            # ------------------------------------------------
+            # STEP 3.5: VALID ARTICLE
+            # ------------------------------------------------
+
+            if fully_matched:
+
+                valid.append(article)
+
+                logger.debug(
+                    "Citation validated: article=%s law=%s crime_type=%s",
+                    article_number,
+                    expected_law,
+                    crime_type,
+                )
+
+                continue
+
+            # ------------------------------------------------
+            # STEP 3.6: INVALID ARTICLE
+            # ------------------------------------------------
+
+            if expected_law and not law_matched:
+
+                reason = (
+                    f"Law mismatch for article {article_number}. "
+                    f"Expected: {expected_law}. "
+                    f"Found: {sorted(observed_laws)}"
+                )
+
+            elif crime_type and not crime_type_matched:
+
+                reason = (
+                    f"Crime type mismatch for article "
+                    f"{article_number}. "
+                    f"Expected: {crime_type}. "
+                    f"Found: {sorted(observed_crime_types)}"
+                )
+
+                mismatch_count += 1
+
+            else:
+
+                reason = (
+                    f"Article {article_number} exists, "
+                    "but no single chunk matches all "
+                    "required metadata conditions"
+                )
+
+                if crime_type:
+                    mismatch_count += 1
+
+            invalid.append({
+                "article": article,
+                "reason": reason,
+            })
+
+            logger.warning(
+                "Citation validation failed: %s",
+                reason,
+            )
+
+        # ----------------------------------------------------
+        # STEP 3.7: HANDLE QUERY ERRORS
+        # ----------------------------------------------------
+
+        except Exception as exc:
+
+            logger.exception(
+                "Error validating article %s",
+                article_number,
+            )
+
+            invalid.append({
+                "article": article,
+                "reason": (
+                    f"Validation error: {exc}"
+                ),
+            })
+
+            error_count += 1
+
+    # --------------------------------------------------------
+    # STEP 4: BUILD FINAL RESPONSE
+    # --------------------------------------------------------
+
+    response = _build_response(
+        articles=articles,
+        valid=valid,
+        invalid=invalid,
+        found_count=found_count,
+        missing_count=missing_count,
+        mismatch_count=mismatch_count,
+        error_count=error_count,
+    )
+
+    logger.info(
+        "Citation validation completed | "
+        "tenant=%s | total=%s | valid=%s | "
+        "invalid=%s | status=%s",
+        tenant_id,
+        len(articles),
+        len(valid),
+        len(invalid),
+        response["status"],
+    )
+
+    return response

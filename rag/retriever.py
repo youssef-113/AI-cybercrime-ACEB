@@ -18,7 +18,7 @@ def _get_chroma():
     global _chroma_client
 
     if _chroma_client is None:
-        import chromadb
+        import chromadb 
         import os
 
         if config.chroma.client_type == "cloud":
@@ -238,63 +238,6 @@ def _tokenize(text: str) -> set:
         if stripped != t:
             tokens.add(stripped)
     return tokens
-
-
-def _count_arabic_chars(text: str) -> int:
-    return sum(1 for c in text if '\u0600' <= c <= '\u06FF' or '\u0750' <= c <= '\u077F' or '\u08A0' <= c <= '\u08FF' or '\uFB50' <= c <= '\uFDFF' or '\uFE70' <= c <= '\uFEFF')
-
-
-def _keyword_search_all(query: str, collection_name: str, top_k: int, tenant_id: str) -> List[RetrievalResult]:
-    """Full keyword search across ALL articles in ChromaDB.
-    
-    Bypasses vector search entirely — fetches every chunk and scores by
-    keyword/term overlap.  Needed for Arabic queries where the English-only
-    embedding model produces random similarity scores.
-    """
-    collection = _get_collection(collection_name)
-    total = collection.count()
-    if total == 0:
-        return []
-
-    all_data = collection.get(
-        include=["documents", "metadatas"],
-        limit=total,
-    )
-    ids = all_data.get("ids", [])
-    documents = all_data.get("documents", []) or []
-    metadatas = all_data.get("metadatas", []) or []
-
-    query_terms = _tokenize(query)
-    if not query_terms:
-        return []
-
-    scored = []
-    for idx, chunk_id in enumerate(ids):
-        text = documents[idx] if idx < len(documents) else ""
-        meta = metadatas[idx] if idx < len(metadatas) and metadatas[idx] else {}
-
-        # Score by term overlap in text + keywords (keywords weighted 3x)
-        text_terms = _tokenize(text) if text else set()
-        kw_terms = _tokenize(' '.join(_keywords_to_set(meta.get("keywords", ""))))
-        score = len(query_terms & text_terms)
-        score += len(query_terms & kw_terms) * 3
-
-        if score > 0:
-            parent_text = None
-            if meta.get("chunk_type") == "child" and meta.get("parent_id"):
-                parent_text = _fetch_parent_text(collection, meta.get("parent_id"))
-
-            scored.append(RetrievalResult(
-                id=str(chunk_id),
-                text=text,
-                metadata=meta,
-                combined_score=float(score) / float(len(query_terms)),
-                parent_text=parent_text,
-            ))
-
-    scored.sort(key=lambda r: r.combined_score, reverse=True)
-    logger.info(f"Keyword search: {len(scored)} of {total} chunks matched (arabic query)")
-    return scored[:top_k]
 
 
 def hybrid_retrieve(

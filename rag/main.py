@@ -1,7 +1,7 @@
 """RAG Service - Production Legal Retrieval Pipeline
 
 Architecture: Separate ingestion and query pipelines, each scaling independently.
- p
+
 Query path:
 API Gateway -> Semantic Cache -> Query Rewriter -> Hybrid Retriever -> Cross-Encoder Reranker -> Response
 
@@ -12,10 +12,16 @@ Document Upload -> Parse -> Chunk -> Embed -> Index -> ChromaDB
 import asyncio
 import time
 import logging
+import json
+import uuid
+import threading
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import List, Optional, Dict, Any
 
 from fastapi import APIRouter, HTTPException, BackgroundTasks
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .config import config
 
@@ -28,7 +34,7 @@ router = APIRouter(prefix="/rag")
 class RetrieveRequest(BaseModel):
     query: str
     crime_type: str = ""
-    top_k: int = 5
+    top_k: int = Field(default=5, ge=1, le=100)
     tenant_id: str = "default"
     transform_strategy: str = "auto"
     user_id: Optional[str] = None  # For retrieval_logs tracking
@@ -48,10 +54,10 @@ class LawArticle(BaseModel):
 
 
 class CitationValidationResult(BaseModel):
-    valid: List[Dict[str, Any]] = []
-    invalid: List[Dict[str, Any]] = []
+    valid: List[Dict[str, Any]] = Field(default_factory=list)
+    invalid: List[Dict[str, Any]] = Field(default_factory=list)
     status: str = "PASSED"  # PASSED | FAILED
-    validation_details: Dict[str, Any] = {}
+    validation_details: Dict[str, Any] = Field(default_factory=dict)
 
 
 class RetrieveResponse(BaseModel):
@@ -83,7 +89,7 @@ class IndexResponse(BaseModel):
 class FaithfulnessRequest(BaseModel):
     query: str
     answer: str
-    citations: List[Dict[str, Any]] = []
+    citations: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class FaithfulnessResponse(BaseModel):
@@ -171,153 +177,217 @@ def get_stats():
     }
 
 
+# Trace storage is intended for local development/evaluation. Avoid recording PII.
+TRACE_PATH = Path(__file__).resolve().parent / "logs" / "retrieval_traces.jsonl"
+_trace_lock = threading.Lock()
+RRF_K = 60
+
+
+def _article_key(result):
+    meta = result.metadata or {}
+    # A canonical article identifier is preferable to an ambiguous article number.
+    canonical = meta.get("canonical_article_id") or meta.get("article_id")
+    if canonical:
+        return ("canonical", str(canonical))
+    law = str(meta.get("law") or "").strip()
+    number = str(meta.get("article_number") or "").strip()
+    if law and number:
+        return ("law_article", law, number)
+    return ("chunk", str(result.id))
+
+
+def _fuse_results(result_lists):
+    """Deduplicate within each query; use RRF for multi-query ranking."""
+    selected = {}
+    scores = defaultdict(float)
+    for result_list in result_lists:
+        seen = set()
+        for rank, result in enumerate(result_list, start=1):
+            key = _article_key(result)
+            if key in seen:
+                continue
+            seen.add(key)
+            scores[key] += 1.0 / (RRF_K + rank)
+            if key not in selected or result.combined_score > selected[key].combined_score:
+                selected[key] = result
+    merged = list(selected.values())
+    if len(result_lists) > 1:
+        merged.sort(key=lambda r: (scores[_article_key(r)], r.combined_score), reverse=True)
+    else:
+        merged.sort(key=lambda r: r.combined_score, reverse=True)
+    for rank, result in enumerate(merged, start=1):
+        result.retrieval_rank = rank
+        # The dataclass may not yet declare fusion_score; trace can still read it.
+        result.fusion_score = scores[_article_key(result)] if len(result_lists) > 1 else None
+    return merged
+
+
+def _result_trace(result):
+    meta = result.metadata or {}
+    return {
+        "id": result.id,
+        "law": meta.get("law"),
+        "article_number": meta.get("article_number"),
+        "vector_score": result.vector_score,
+        "bm25_score": result.bm25_score,
+        "combined_score": result.combined_score,
+        "fusion_score": getattr(result, "fusion_score", None),
+        "retrieval_rank": result.retrieval_rank,
+        "reranker_score": result.reranker_score,
+        "reranker_rank": result.reranker_rank,
+    }
+
+
+def _append_trace(trace):
+    TRACE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with _trace_lock:
+        with TRACE_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(trace, ensure_ascii=False, default=str) + "\n")
+
+
 @router.post("/retrieve", response_model=RetrieveResponse)
 async def retrieve(request: RetrieveRequest):
-    start_time = time.time()
-    enhanced_query = f"{request.crime_type}: {request.query}" if request.crime_type else request.query
-
-    # Import citation validation
+    start = time.perf_counter()
+    request_id = str(uuid.uuid4())
+    enhanced_query = (
+        f"{request.crime_type}: {request.query}" if request.crime_type else request.query
+    )
     from .citations import validate_citations
 
+    # Cache hit bypasses retrieval and reranking. Cache hits do not produce a
+    # new retrieval trace; disable the cache when benchmarking retrieval quality.
     try:
         from .cache import lookup
-        cached = lookup(enhanced_query, request.tenant_id)
-
+        cached = await asyncio.to_thread(lookup, enhanced_query, request.tenant_id)
         if cached:
-            latency = (time.time() - start_time) * 1000
-            articles_data = cached.response.get("articles", [])
-
-            # Validate citations for cached response
-            citation_validation = validate_citations(
-                articles_data,
-                request.crime_type,
-                request.tenant_id
+            cached_articles = cached.response.get("articles", [])
+            validation = await asyncio.to_thread(
+                validate_citations, cached_articles, request.crime_type, request.tenant_id
             )
-
             return RetrieveResponse(
-                articles=[LawArticle(**a) for a in articles_data],
+                articles=[LawArticle(**a) for a in cached_articles],
                 cache_hit=True,
                 cache_source=cached.source,
                 query_strategy="cache",
-                latency_ms=round(latency, 2),
-                citation_validation_status=CitationValidationResult(**citation_validation),
+                latency_ms=round((time.perf_counter() - start) * 1000, 2),
+                citation_validation_status=CitationValidationResult(**validation),
             )
-
-    except Exception as e:
-        logger.warning(f"Cache lookup failed: {e}")
+    except Exception as exc:
+        logger.warning("Cache lookup failed: %s", exc)
 
     strategy_used = "none"
-    queries = [enhanced_query]
-
+    vector_queries = [enhanced_query]
+    keyword_queries = [enhanced_query]
     if request.transform_strategy != "none":
         try:
             from .query_transform import transform_query
-            transform_result = await transform_query(enhanced_query, request.transform_strategy)
-            queries = transform_result["queries"]
-            strategy_used = transform_result["strategy"]
-        except Exception as e:
-            logger.warning(f"Query transform failed, using original query: {e}")
-
-    all_results = []
+            transformed = await transform_query(enhanced_query, request.transform_strategy)
+            strategy_used = transformed["strategy"]
+            vector_queries = transformed.get("vector_queries", transformed["queries"])
+            keyword_queries = transformed.get("keyword_queries", transformed["queries"])
+        except Exception as exc:
+            logger.warning("Query transformation failed; using original query: %s", exc)
 
     try:
-        from .retriever import retrieve_and_validate
-
-        loop = asyncio.get_event_loop()
-        retrieval_tasks = []
-        for q in queries:
-            retrieval_tasks.append(
-                loop.run_in_executor(None, retrieve_and_validate, q, request.top_k * 2, request.tenant_id, None, request.crime_type)
+        from .retriever import hybrid_retrieve
+        tasks = []
+        for index, vector_query in enumerate(vector_queries):
+            keyword_query = (
+                keyword_queries[index] if index < len(keyword_queries) else enhanced_query
             )
+            tasks.append(asyncio.to_thread(
+                hybrid_retrieve,
+                query=vector_query,
+                top_k=request.top_k * 2,
+                tenant_id=request.tenant_id,
+                keyword_query=keyword_query,
+            ))
+        result_lists = await asyncio.gather(*tasks)
+    except Exception as exc:
+        logger.exception("Hybrid retrieval failed")
+        raise HTTPException(status_code=503, detail="Retrieval service unavailable") from exc
 
-        for rv in await asyncio.gather(*retrieval_tasks):
-            all_results.extend(rv.get("results", []))
-            validation = rv.get("validation")
-
-    except Exception as e:
-        logger.error(f"Hybrid retrieval failed: {e}")
-        raise HTTPException(status_code=503, detail=f"Retrieval service unavailable: {e}")
-
-    seen_ids = set()
-    seen_articles = set()
-    unique_results = []
-
-    for r in all_results:
-        article_num = r.metadata.get("article_number", "") if r.metadata else ""
-        if article_num not in seen_articles:
-            seen_ids.add(r.id)
-            seen_articles.add(article_num)
-            unique_results.append(r)
-
+    retrieved = _fuse_results(result_lists)
+    before_reranking = [_result_trace(r) for r in retrieved]
+    final_results = retrieved[:request.top_k]
+    reranker_applied = False
     try:
-       from .reranker import rerank
-       loop = asyncio.get_event_loop()
-       unique_results = await loop.run_in_executor(None, rerank, request.query, unique_results, request.top_k)
-    except Exception as e:
-       logger.warning(f"Reranking failed: {e}")
-       unique_results = unique_results[:request.top_k]
+        from .reranker import rerank
+        # rerank must be the async implementation using asyncio.to_thread internally.
+        final_results = await rerank(request.query, retrieved, top_n=request.top_k)
+        reranker_applied = any(r.reranker_score is not None for r in final_results)
+    except Exception as exc:
+        logger.warning("Reranking failed; retaining retrieval order: %s", exc)
+        final_results = retrieved[:request.top_k]
 
     articles = []
-
-    for r in unique_results:
+    for r in final_results:
         meta = r.metadata or {}
+        articles.append(LawArticle(
+            article_number=str(meta.get("article_number") or "Unknown"),
+            law=str(meta.get("law") or "Unknown"),
+            text=r.text,
+            # Backward compatibility: this is still the hybrid retrieval score.
+            relevance_score=float(r.combined_score),
+            penalty_ar=meta.get("penalty_ar"),
+            summary=meta.get("summary"),
+            keywords=meta.get("keywords", ""),
+            chunk_type=meta.get("chunk_type"),
+            parent_text=getattr(r, "parent_text", None),
+        ))
 
-        articles.append(
-            LawArticle(
-                article_number=str(meta.get("article_number", "Unknown")),
-                law=str(meta.get("law", "Unknown")),
-                text=r.text,
-                relevance_score=float(r.combined_score),
-                penalty_ar=meta.get("penalty_ar"),
-                summary=meta.get("summary"),
-                keywords=meta.get("keywords", ""),
-                chunk_type=meta.get("chunk_type"),
-                parent_text=getattr(r, "parent_text", None),
-            )
-        )
+    articles_dicts = [a.model_dump() for a in articles]
+    validation = await asyncio.to_thread(
+        validate_citations, articles_dicts, request.crime_type, request.tenant_id
+    )
+    latency = (time.perf_counter() - start) * 1000
 
-    latency = (time.time() - start_time) * 1000
+    trace = {
+        "request_id": request_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "query": request.query,
+        "tenant_id": request.tenant_id,
+        "strategy": strategy_used,
+        "vector_queries": vector_queries,
+        "keyword_queries": keyword_queries,
+        "retrieved_results": before_reranking,
+        "reranked_results": [_result_trace(r) for r in final_results],
+        "reranker_applied": reranker_applied,
+        "cache_hit": False,
+        "latency_ms": round(latency, 2),
+    }
+    try:
+        await asyncio.to_thread(_append_trace, trace)
+    except Exception as exc:
+        logger.warning("Retrieval trace logging failed: %s", exc)
 
     try:
         from .observability import record_retrieval, RetrievalMetric
-
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, record_retrieval, RetrievalMetric(
+        metric = RetrievalMetric(
             timestamp=time.time(),
             query=request.query,
             tenant_id=request.tenant_id,
             strategy=strategy_used,
             num_results=len(articles),
             top_score=articles[0].relevance_score if articles else 0.0,
-            avg_score=sum(a.relevance_score for a in articles) / len(articles) if articles else 0.0,
+            avg_score=(sum(a.relevance_score for a in articles) / len(articles)) if articles else 0.0,
             cache_hit=False,
             latency_ms=latency,
-            reranker_applied=config.reranker.enabled,
+            reranker_applied=reranker_applied,
             query_transformed=strategy_used != "none",
-        ))
-
-    except Exception as e:
-        logger.warning(f"Metrics recording failed: {e}")
-
-    response_dict = {
-        "articles": [a.dict() for a in articles],
-    }
+        )
+        await asyncio.to_thread(record_retrieval, metric)
+    except Exception as exc:
+        logger.warning("Metrics recording failed: %s", exc)
 
     if articles:
         try:
             from .cache import store
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(None, store, enhanced_query, response_dict, request.tenant_id)
-        except Exception as e:
-            logger.warning(f"Cache store failed: {e}")
-
-    # Validate citations before returning
-    articles_dicts = [a.dict() for a in articles]
-    citation_validation = validate_citations(
-        articles_dicts,
-        request.crime_type,
-        request.tenant_id
-    )
+            await asyncio.to_thread(
+                store, enhanced_query, {"articles": articles_dicts}, request.tenant_id
+            )
+        except Exception as exc:
+            logger.warning("Cache store failed: %s", exc)
 
     return RetrieveResponse(
         articles=articles,
@@ -325,7 +395,7 @@ async def retrieve(request: RetrieveRequest):
         cache_source=None,
         query_strategy=strategy_used,
         latency_ms=round(latency, 2),
-        citation_validation_status=CitationValidationResult(**citation_validation),
+        citation_validation_status=CitationValidationResult(**validation),
     )
 
 

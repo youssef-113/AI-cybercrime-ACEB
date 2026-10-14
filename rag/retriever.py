@@ -61,6 +61,10 @@ class RetrievalResult:
     bm25_score: float = 0.0
     combined_score: float = 0.0
     parent_text: Optional[str] = None
+    reranker_score: Optional[float] = None
+    retrieval_rank: Optional[int] = None
+    reranker_rank: Optional[int] = None
+    fusion_score: Optional[float] = None
 
     def to_dict(self) -> Dict:
         return {
@@ -71,6 +75,10 @@ class RetrievalResult:
             "vector_score": round(self.vector_score, 4),
             "bm25_score": round(self.bm25_score, 4),
             "combined_score": round(self.combined_score, 4),
+            "fusion_score": self.fusion_score,
+            "retrieval_rank": self.retrieval_rank,
+            "reranker_score": self.reranker_score,
+            "reranker_rank": self.reranker_rank,
         }
 
 
@@ -245,6 +253,7 @@ def hybrid_retrieve(
     top_k: int = None,
     tenant_id: str = "default",
     collection_name: str = None,
+    keyword_query: Optional[str] = None,
 ) -> List[RetrievalResult]:
 
     top_k = top_k or config.retriever.top_k
@@ -264,7 +273,10 @@ def hybrid_retrieve(
     if not vector_results:
         return []
 
-    bm25_scores = _bm25_like_scores(query, vector_results)
+    bm25_scores = _bm25_like_scores(
+        keyword_query if keyword_query is not None else query,
+        vector_results,
+    )
 
     vec_weight = config.retriever.vector_weight
     bm25_weight = config.retriever.bm25_weight
@@ -274,10 +286,17 @@ def hybrid_retrieve(
         result.bm25_score = bm25
         result.combined_score = (vec_weight * result.vector_score) + (bm25_weight * bm25)
 
-    vector_results.sort(key=lambda r: r.combined_score, reverse=True)
+    vector_results.sort(
+        key=lambda r: r.combined_score,
+        reverse=True,
+    )
 
-    logger.info(f"Hybrid retrieve returned {len(vector_results[:top_k])} results")
-    return vector_results[:top_k]
+    final_results = vector_results[:top_k]
+
+    for rank, result in enumerate(final_results, start=1):
+        result.retrieval_rank = rank
+
+    return final_results
 
 
 def retrieve_and_validate(

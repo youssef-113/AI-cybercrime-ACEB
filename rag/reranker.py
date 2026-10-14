@@ -1,10 +1,10 @@
-"""Cross-Encoder Reranker
+"""Async Cross-Encoder reranker with preserved retrieval scores and ranks."""
 
-Reranks retrieved results using a cross-encoder model.
-Cross-encoder reranking alone solves nearly 80% of lookup-style queries.
-"""
+import asyncio
 import logging
-from math import exp
+import math
+import threading
+from copy import copy
 from typing import List, Optional
 
 from .config import config
@@ -13,79 +13,93 @@ from .retriever import RetrievalResult
 logger = logging.getLogger("rag.reranker")
 
 _reranker_model = None
+_model_lock = threading.Lock()
+_inference_lock = threading.Lock()
 
 
-def _sigmoid(x: float) -> float:
-    try:
-        return 1.0 / (1.0 + exp(-x))
-    except OverflowError:
-        return 0.0 if x < 0 else 1.0
-
-
-def _get_reranker():
-    """Lazy cross-encoder model initialization."""
+def _load_model():
+    """Load model once; serialize initialization across concurrent requests."""
     global _reranker_model
-    if _reranker_model is None and config.reranker.enabled:
-        try:
+    if _reranker_model is not None:
+        return _reranker_model
+    with _model_lock:
+        if _reranker_model is None:
             from sentence_transformers import CrossEncoder
             _reranker_model = CrossEncoder(config.reranker.model_name)
-            logger.info(f"Cross-encoder reranker loaded: {config.reranker.model_name}")
-        except Exception as e:
-            logger.warning(f"Failed to load reranker model: {e}")
-            _reranker_model = None
+            logger.info("Cross-encoder loaded: %s", config.reranker.model_name)
     return _reranker_model
 
 
-def rerank(
+async def _get_reranker():
+    if not config.reranker.enabled:
+        return None
+    try:
+        return await asyncio.to_thread(_load_model)
+    except Exception:
+        logger.exception("Failed to load cross-encoder")
+        return None
+
+
+def _predict(model, pairs):
+    """Prevent simultaneous inference on the shared model instance."""
+    with _inference_lock:
+        return model.predict(pairs, show_progress_bar=False)
+
+
+async def rerank(
     query: str,
     results: List[RetrievalResult],
-    top_n: int = None,
+    top_n: Optional[int] = None,
 ) -> List[RetrievalResult]:
-    """Rerank retrieval results using cross-encoder.
-
-    Takes the top-K retrieved results and re-scores them
-    with a cross-encoder for better precision.
-    """
-    if not config.reranker.enabled:
-        logger.debug("Reranker disabled, returning original results")
-        return results
-
-    top_n = top_n or config.reranker.top_n
-    model = _get_reranker()
-
-    if model is None:
-        logger.warning("Reranker model unavailable, returning original results")
-        return results[:top_n]
-
+    """Rerank candidates without mutating inputs or overwriting retrieval scores."""
     if not results:
-        return results
+        return []
+
+    if top_n is None:
+        top_n = config.reranker.top_n
+    if top_n <= 0:
+        return []
+
+    candidates = [copy(result) for result in results]
+    for rank, result in enumerate(candidates, start=1):
+        if result.retrieval_rank is None:
+            result.retrieval_rank = rank
+        result.reranker_score = None
+        result.reranker_rank = None
+
+    # A separate list preserves retrieval order for all failure paths.
+    original_order = list(candidates)
+
+    if not config.reranker.enabled:
+        return original_order[:top_n]
+
+    model = await _get_reranker()
+    if model is None:
+        return original_order[:top_n]
+
+    pairs = [(query, result.text or "") for result in candidates]
 
     try:
-        original_scores = [r.combined_score for r in results]
+        scores = await asyncio.to_thread(_predict, model, pairs)
+        if len(scores) != len(candidates):
+            raise ValueError("Cross-encoder returned an unexpected number of scores")
 
-        # Build query-document pairs for cross-encoder
-        pairs = [(query, r.text) for r in results]
+        parsed_scores = [float(score) for score in scores]
+        if not all(math.isfinite(score) for score in parsed_scores):
+            raise ValueError("Cross-encoder returned a non-finite score")
 
-        # Cross-encoder scoring
-        scores = model.predict(pairs, show_progress_bar=False)
+        for result, score in zip(candidates, parsed_scores):
+            result.reranker_score = score
 
-        reranker_scores = [_sigmoid(float(s)) for s in scores]
-        score_range = max(reranker_scores) - min(reranker_scores)
+        candidates.sort(key=lambda result: result.reranker_score, reverse=True)
+        for rank, result in enumerate(candidates, start=1):
+            result.reranker_rank = rank
 
-        if score_range < 0.01:
-            logger.debug("Reranker scores not discriminative, preserving original scores")
-            for i, result in enumerate(results):
-                result.combined_score = original_scores[i]
-            return results[:top_n]
-
-        for i, result in enumerate(results):
-            result.combined_score = reranker_scores[i]
-
-        results.sort(key=lambda r: r.combined_score, reverse=True)
-
-        logger.debug(f"Reranked {len(results)} results, returning top {top_n}")
-        return results[:top_n]
-
-    except Exception as e:
-        logger.error(f"Reranking failed: {e}")
-        return results[:top_n]
+        logger.debug("Reranked %d candidates; returning %d", len(candidates), min(top_n, len(candidates)))
+        return candidates[:top_n]
+    except Exception:
+        logger.exception("Reranking failed; restoring retrieval order")
+        for result in original_order:
+            result.reranker_score = None
+            result.reranker_rank = None
+        return original_order[:top_n]

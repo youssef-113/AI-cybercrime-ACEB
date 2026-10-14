@@ -1,207 +1,586 @@
-"""Query Transformation - HyDE, RAG-Fusion, Step-Back Prompting
-
-Query transformation solves many retrieval issues:
-- HyDE: works well for short queries
-- RAG-Fusion: generates multiple query variations and merges results
-- Step-back prompting: helps with complex, multi-step questions
-
-LLM Provider: Ollama (local) by default, falls back to Groq if configured.
 """
+Query Transformation - HyDE, RAG-Fusion, Step-Back Prompting.
+
+LLM Provider:
+- Ollama (default)
+- Groq (fallback)
+
+Supported strategies:
+- none
+- hyde
+- fusion
+- step_back
+- auto
+"""
+
 import logging
-from typing import List, Dict, Optional
+import re
+from typing import Any, Dict, List
 
 import httpx
 
 from .config import config
 
+
 logger = logging.getLogger("rag.query_transform")
 
+VALID_STRATEGIES = {
+    "auto",
+    "none",
+    "hyde",
+    "fusion",
+    "step_back",
+}
 
-async def _call_ollama(prompt: str, system: str = "", max_tokens: int = 300) -> str:
-    """Call Ollama API for query transformation."""
+
+# ============================================================
+# LLM PROVIDERS
+# ============================================================
+
+async def _call_ollama(
+    prompt: str,
+    system: str = "",
+    max_tokens: int = 300,
+) -> str:
+
     base_url = config.ollama.base_url.rstrip("/")
-    model = config.ollama.model
 
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
+        async with httpx.AsyncClient(
+            timeout=config.ollama.timeout
+        ) as client:
+
+            response = await client.post(
                 f"{base_url}/api/generate",
                 json={
-                    "model": model,
+                    "model": config.ollama.model,
                     "prompt": prompt,
-                    "system": system or "You are a legal research assistant specializing in Egyptian cybercrime law. Be concise.",
+                    "system": system or (
+                        "You are a legal research assistant "
+                        "specializing in Egyptian cybercrime law. "
+                        "Follow the requested output format."
+                    ),
                     "stream": False,
                     "options": {
                         "temperature": config.ollama.temperature,
                         "num_predict": max_tokens,
                     },
                 },
-                timeout=config.ollama.timeout,
             )
-            resp.raise_for_status()
-            data = resp.json()
-            return data.get("response", prompt).strip()
-    except Exception as e:
-        logger.warning(f"Ollama call failed: {e}")
+
+            response.raise_for_status()
+
+            data = response.json()
+
+            return str(
+                data.get("response") or ""
+            ).strip()
+
+    except Exception as exc:
+        logger.warning(
+            "Ollama query transformation failed: %s",
+            exc,
+        )
         return ""
 
 
-async def _call_groq(prompt: str, system: str = "", max_tokens: int = 300) -> str:
-    """Call Groq API as fallback LLM."""
-    from services.common.llm_client import llm_request
-    
+async def _call_groq(
+    prompt: str,
+    system: str = "",
+    max_tokens: int = 300,
+) -> str:
+
     try:
-        full_prompt = f"{system}\n\n{prompt}" if system else prompt
+        from services.common.llm_client import llm_request
+
+        full_prompt = (
+            f"{system}\n\n{prompt}"
+            if system
+            else prompt
+        )
+
         result = await llm_request(
             prompt=full_prompt,
             max_tokens=max_tokens,
             temperature=0.3,
         )
-        return result if result else ""
-    except Exception as e:
-        logger.warning(f"Groq call failed: {e}")
+
+        return (
+            result.strip()
+            if isinstance(result, str)
+            else ""
+        )
+
+    except Exception as exc:
+        logger.warning(
+            "Groq query transformation failed: %s",
+            exc,
+        )
         return ""
 
 
-async def _call_llm(prompt: str, system: str = "", max_tokens: int = 300) -> str:
-    """Call LLM for query transformation. Tries Ollama first, then Groq."""
+async def _call_llm(
+    prompt: str,
+    system: str = "",
+    max_tokens: int = 300,
+) -> str:
+
     provider = config.query_transform.llm_provider
 
     if provider == "ollama":
-        result = await _call_ollama(prompt, system, max_tokens)
+
+        result = await _call_ollama(
+            prompt,
+            system,
+            max_tokens,
+        )
+
         if result:
             return result
-        # Fall through to Groq if Ollama fails
-        logger.info("Ollama failed, trying Groq fallback")
+
+        logger.info(
+            "Ollama unavailable. Trying Groq fallback."
+        )
 
     if provider in ("groq", "ollama"):
-        result = await _call_groq(prompt, system, max_tokens)
+
+        result = await _call_groq(
+            prompt,
+            system,
+            max_tokens,
+        )
+
         if result:
             return result
 
-    logger.warning("All LLM providers failed for query transform")
-    return prompt
+    logger.warning(
+        "All LLM providers failed for query transformation."
+    )
 
+    # Important:
+    # Never return the system prompt as a search query.
+    return ""
+
+
+# ============================================================
+# HyDE TRANSFORMATION
+# ============================================================
 
 async def hyde_transform(query: str) -> str:
-    """HyDE (Hypothetical Document Embeddings).
 
-    Generate a hypothetical answer to the query, then use that
-    answer's embedding for retrieval. Works well for short queries.
-    """
     if not config.query_transform.hyde_enabled:
         return query
 
-    prompt = f"""Given this legal query about Egyptian cybercrime law, write a hypothetical detailed answer paragraph that would be the ideal retrieval result. The answer should use legal terminology and reference specific law articles where possible.
+    prompt = f"""
+You are generating a hypothetical legal passage
+for semantic retrieval.
 
-Query: {query}
+Write a short hypothetical passage in Arabic that
+is semantically relevant to the user's question
+about Egyptian cybercrime law.
 
-Hypothetical answer:"""
+Rules:
+- Use relevant Egyptian legal terminology.
+- Do not invent article numbers.
+- Do not invent law numbers.
+- Do not invent specific penalties.
+- Do not invent citations.
+- Do not present the passage as verified legal advice.
+- Return only the hypothetical passage in Arabic.
 
-    result = await _call_llm(prompt, max_tokens=200)
-    logger.debug(f"HyDE transform: '{query[:50]}' -> '{result[:50]}'")
+User query:
+{query}
+
+Hypothetical passage:
+"""
+
+    result = await _call_llm(
+        prompt,
+        max_tokens=200,
+    )
+
+    logger.debug(
+        "HyDE generated %d characters",
+        len(result),
+    )
+
     return result
 
 
-async def rag_fusion_transform(query: str) -> List[str]:
-    """RAG-Fusion: Generate multiple query variations.
+# ============================================================
+# RAG-FUSION QUERY GENERATION
+# ============================================================
 
-    Creates N different phrasings of the same query,
-    retrieves for each, and merges results.
-    """
+async def rag_fusion_transform(
+    query: str,
+) -> List[str]:
+
     if not config.query_transform.rag_fusion_enabled:
         return [query]
 
-    n = config.query_transform.rag_fusion_queries
+    n = max(
+        0,
+        int(config.query_transform.rag_fusion_queries),
+    )
 
-    prompt = f"""Generate {n} different search queries that all seek the same legal information as the original query. Each variation should use different legal terminology and phrasing. Return ONLY the queries, one per line, numbered.
+    if n == 0:
+        return [query]
 
-Original query: {query}
+    prompt = f"""
+Generate {n} distinct Arabic search queries that seek
+exactly the same legal information as the original query.
 
-Variations:"""
+Rules:
+- Use different legal terminology and phrasing.
+- Preserve the original legal meaning.
+- Preserve explicit law numbers and article numbers.
+- Preserve dates and legal constraints.
+- Do not invent legal claims.
+- Return ONLY the queries.
+- Return one query per line.
+- Number them using 1., 2., etc.
 
-    result = await _call_llm(prompt, max_tokens=300)
+Original query:
+{query}
 
-    # Parse numbered list
+Variations:
+"""
+
+    response = await _call_llm(
+        prompt,
+        max_tokens=max(300, n * 65),
+    )
+
     variations = []
-    for line in result.split("\n"):
-        line = line.strip()
-        # Remove numbering like "1. ", "1) "
-        if line and len(line) > 3:
-            cleaned = line.lstrip("0123456789.-) ")
-            if cleaned:
-                variations.append(cleaned)
 
-    # Always include original query
-    all_queries = [query] + variations[:n]
-    logger.debug(f"RAG-Fusion: generated {len(all_queries)} query variations")
+    seen = {
+        query.strip().casefold()
+    }
+
+    for line in response.splitlines():
+
+        cleaned = re.sub(
+            r"^\s*\d+[.)]\s*",
+            "",
+            line,
+        ).strip()
+
+        if not cleaned:
+            continue
+
+        normalized = cleaned.casefold()
+
+        if normalized in seen:
+            continue
+
+        seen.add(normalized)
+
+        variations.append(cleaned)
+
+        if len(variations) >= n:
+            break
+
+    all_queries = [query] + variations
+
+    logger.debug(
+        "RAG-Fusion generated %d total queries",
+        len(all_queries),
+    )
+
     return all_queries
 
 
-async def step_back_transform(query: str) -> str:
-    """Step-back prompting for complex, multi-step questions.
+# ============================================================
+# STEP-BACK TRANSFORMATION
+# ============================================================
 
-    Generates a broader, more general version of the query
-    to retrieve relevant background context.
-    """
+async def step_back_transform(
+    query: str,
+) -> str:
+
     if not config.query_transform.step_back_enabled:
         return query
 
-    prompt = f"""Given this specific legal query, generate a broader, more general question about the underlying legal concept or principle. This helps retrieve relevant background context.
+    prompt = f"""
+Given the following legal question, generate
+one broader question about the same underlying
+Egyptian legal concept.
 
-Specific query: {query}
+Rules:
+- Preserve the original legal subject.
+- Preserve the Egyptian legal jurisdiction.
+- Do not invent laws or citations.
+- Return ONLY the broader question.
+- Write the question in Arabic.
 
-Broader question:"""
+Specific question:
+{query}
 
-    result = await _call_llm(prompt, max_tokens=150)
-    logger.debug(f"Step-back: '{query[:50]}' -> '{result[:50]}'")
+Broader question:
+"""
+
+    result = await _call_llm(
+        prompt,
+        max_tokens=150,
+    )
+
+    logger.debug(
+        "Step-back generated %d characters",
+        len(result),
+    )
+
     return result
 
 
-async def transform_query(query: str, strategy: str = "auto") -> Dict:
-    """Apply query transformation based on strategy.
+# ============================================================
+# MAIN QUERY TRANSFORMATION
+# ============================================================
 
-    Args:
-        query: Original user query
-        strategy: "hyde" | "fusion" | "step_back" | "auto"
+async def transform_query(
+    query: str,
+    strategy: str = "auto",
+) -> Dict[str, Any]:
+
+    """
+    Transform a user query using the selected strategy.
 
     Returns:
-        Dict with transformed queries and metadata
+        original_query
+        strategy
+        queries
+        vector_queries
+        keyword_queries
+
+    Additional metadata may include:
+        hyde_document
+        step_back_query
+        fallback_reason
+        error
+
+    Notes:
+        queries is retained for backward compatibility.
+
+        vector_queries should be used for dense retrieval.
+
+        keyword_queries should be used for keyword/BM25
+        retrieval.
     """
+
+    # --------------------------------------------------------
+    # 1. Input Validation
+    # --------------------------------------------------------
+
+    if not isinstance(query, str) or not query.strip():
+
+        raise ValueError(
+            "Query must be a non-empty string."
+        )
+
+    query = query.strip()
+
+    if strategy not in VALID_STRATEGIES:
+
+        raise ValueError(
+            f"Unsupported query transformation strategy: "
+            f"{strategy}"
+        )
+
+    # --------------------------------------------------------
+    # 2. Automatic Strategy Selection
+    # --------------------------------------------------------
+
     if strategy == "auto":
+
         word_count = len(query.split())
-        if word_count <= 5 and config.query_transform.hyde_enabled:
+
+        if (
+            word_count <= 5
+            and config.query_transform.hyde_enabled
+        ):
+
             strategy = "hyde"
-        elif "?" in query and word_count > 15 and config.query_transform.step_back_enabled:
+
+        elif (
+            ("?" in query or "؟" in query)
+            and word_count > 15
+            and config.query_transform.step_back_enabled
+        ):
+
             strategy = "step_back"
+
         elif config.query_transform.rag_fusion_enabled:
+
             strategy = "fusion"
+
         else:
+
             strategy = "none"
 
-    result = {"original_query": query, "strategy": strategy, "queries": [query]}
+    # --------------------------------------------------------
+    # 3. Default Result
+    # --------------------------------------------------------
+
+    result = {
+        "original_query": query,
+        "strategy": strategy,
+        "queries": [query],
+        "vector_queries": [query],
+        "keyword_queries": [query],
+    }
+
+    # --------------------------------------------------------
+    # 4. Apply Transformation
+    # --------------------------------------------------------
 
     try:
+
+        # ----------------------------------------------------
+        # NONE
+        # ----------------------------------------------------
+
         if strategy == "none":
-            result["queries"] = [query]
+
+            return result
+
+        # ----------------------------------------------------
+        # HyDE
+        # ----------------------------------------------------
 
         elif strategy == "hyde":
+
+            if not config.query_transform.hyde_enabled:
+
+                result["strategy"] = "none"
+
+                result["fallback_reason"] = (
+                    "hyde_disabled"
+                )
+
+                return result
+
             transformed = await hyde_transform(query)
-            result["queries"] = [transformed]
+
+            if not transformed.strip():
+
+                result["strategy"] = "none"
+
+                result["fallback_reason"] = (
+                    "hyde_generation_failed"
+                )
+
+                return result
+
             result["hyde_document"] = transformed
 
+            # Backward-compatible output
+            result["queries"] = [transformed]
+
+            # Dense retrieval uses hypothetical passage
+            result["vector_queries"] = [transformed]
+
+            # Keyword retrieval uses original query
+            result["keyword_queries"] = [query]
+
+        # ----------------------------------------------------
+        # RAG-FUSION
+        # ----------------------------------------------------
+
         elif strategy == "fusion":
+
+            if not config.query_transform.rag_fusion_enabled:
+
+                result["strategy"] = "none"
+
+                result["fallback_reason"] = (
+                    "fusion_disabled"
+                )
+
+                return result
+
             variations = await rag_fusion_transform(query)
+
+            if len(variations) <= 1:
+
+                result["strategy"] = "none"
+
+                result["fallback_reason"] = (
+                    "fusion_generation_failed"
+                )
+
+                return result
+
             result["queries"] = variations
 
+            result["vector_queries"] = variations
+
+            result["keyword_queries"] = variations
+
+        # ----------------------------------------------------
+        # STEP-BACK
+        # ----------------------------------------------------
+
         elif strategy == "step_back":
+
+            if not config.query_transform.step_back_enabled:
+
+                result["strategy"] = "none"
+
+                result["fallback_reason"] = (
+                    "step_back_disabled"
+                )
+
+                return result
+
             broader = await step_back_transform(query)
-            result["queries"] = [query, broader]
+
+            if (
+                not broader.strip()
+                or broader.strip() == query
+            ):
+
+                result["strategy"] = "none"
+
+                result["fallback_reason"] = (
+                    "step_back_generation_failed"
+                )
+
+                return result
+
             result["step_back_query"] = broader
 
-    except Exception as e:
-        logger.error(f"Query transformation failed: {e}")
-        result["queries"] = [query]
-        result["error"] = str(e)
+            result["queries"] = [
+                query,
+                broader,
+            ]
+
+            result["vector_queries"] = [
+                query,
+                broader,
+            ]
+
+            result["keyword_queries"] = [
+                query,
+                broader,
+            ]
+
+    # --------------------------------------------------------
+    # 5. Exception Handling
+    # --------------------------------------------------------
+
+    except Exception as exc:
+
+        logger.exception(
+            "Query transformation failed"
+        )
+
+        result = {
+            "original_query": query,
+            "strategy": "none",
+            "queries": [query],
+            "vector_queries": [query],
+            "keyword_queries": [query],
+            "fallback_reason": "transformation_exception",
+            "error": str(exc),
+        }
 
     return result

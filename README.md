@@ -178,5 +178,4 @@ Key endpoints:
 
 - Youssef Bassiony — AI & System Architecture
 - Youssef Rifat — AI & System Architecture
-- Youstina Samy — AI & System Architecture
-- Hager Soliman — AI & System Architecture
+
